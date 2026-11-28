@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/uptimenine/serve/internal/agent/healing"
 	"github.com/uptimenine/serve/internal/agent/health"
 	"github.com/uptimenine/serve/internal/agent/proxy"
 	"github.com/uptimenine/serve/internal/agent/reconciler"
@@ -50,7 +51,10 @@ type Deps struct {
 	Health   health.Checker
 	Proxy    proxy.Manager
 	LastGood LastGoodStore
-	Sleeper  Sleeper
+	// Events receives warnings that must not fail a committed deploy, such
+	// as an old image that could not be removed. Optional.
+	Events  healing.EventSink
+	Sleeper Sleeper
 }
 
 // Engine performs a blue-green deploy: it boots the candidate version next
@@ -583,15 +587,17 @@ func (e *Engine) retireOldVersions(ctx context.Context, desired planner.DesiredS
 		scopes = append(scopes, scope)
 	}
 	sort.Strings(scopes)
+	var removedImages []string
 	for _, scope := range scopes {
 		generation := func(state runtime.ContainerState) string { return state.Name }
 		if scope == "version" {
 			generation = func(state runtime.ContainerState) string { return state.Labels["serve.version"] }
 		}
-		if err := e.retire(ctx, desired, groups[scope], generation); err != nil {
+		if err := e.retire(ctx, desired, groups[scope], generation, &removedImages); err != nil {
 			return err
 		}
 	}
+	e.removeImages(ctx, desired, removedImages)
 	return nil
 }
 
@@ -601,7 +607,7 @@ func (e *Engine) retireOldVersions(ctx context.Context, desired planner.DesiredS
 // the daemon restarts, which would run it next to its replacement on the same
 // volume or host port. Reactivating a retained spec recreates its container,
 // which restores the configured policy.
-func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, states []runtime.ContainerState, generation func(runtime.ContainerState) string) error {
+func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, states []runtime.ContainerState, generation func(runtime.ContainerState) string, removedImages *[]string) error {
 	byGeneration := map[string][]runtime.ContainerState{}
 	for _, state := range states {
 		byGeneration[generation(state)] = append(byGeneration[generation(state)], state)
@@ -636,6 +642,7 @@ func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, state
 				if err := e.deps.Runtime.RemoveContainer(ctx, state.ID); err != nil {
 					return err
 				}
+				*removedImages = append(*removedImages, state.Image)
 				continue
 			}
 			if isDependency(state) && state.Restart.Policy != "" && state.Restart.Policy != "no" {
@@ -646,6 +653,29 @@ func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, state
 		}
 	}
 	return nil
+}
+
+// removeImages deletes the images of removed containers so retired releases
+// do not fill the host's disk. The runtime keeps an image that any container
+// still uses, which protects retained versions and shared dependency images.
+// The deploy is already committed, so a failure is reported, not returned.
+func (e *Engine) removeImages(ctx context.Context, desired planner.DesiredState, images []string) {
+	seen := map[string]bool{}
+	for _, image := range images {
+		if image == "" || seen[image] {
+			continue
+		}
+		seen[image] = true
+		if err := e.deps.Runtime.RemoveImage(ctx, image); err != nil && e.deps.Events != nil {
+			_ = e.deps.Events.Emit(ctx, healing.LifecycleEvent{
+				Name:        "image_removal_failed",
+				Service:     desired.Service,
+				Destination: desired.Destination,
+				Version:     desired.Version,
+				Image:       image,
+			})
+		}
+	}
 }
 
 func newestCreation(states []runtime.ContainerState) time.Time {
