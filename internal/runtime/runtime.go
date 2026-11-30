@@ -28,7 +28,13 @@ type Runtime interface {
 	CreateContainer(ctx context.Context, spec ContainerSpec) (ContainerID, error)
 	StartContainer(ctx context.Context, id ContainerID) error
 	StopContainer(ctx context.Context, id ContainerID, timeout time.Duration) error
+	// SetRestartPolicy changes the restart policy of an existing container.
+	SetRestartPolicy(ctx context.Context, id ContainerID, policy RestartPolicy) error
 	RemoveContainer(ctx context.Context, id ContainerID) error
+	// RemoveImage removes the image a removed container ran, without forcing.
+	// An image that any container still uses, that is already absent, or whose
+	// reference now names a different image is left alone without an error.
+	RemoveImage(ctx context.Context, image Image) error
 	InspectContainer(ctx context.Context, id ContainerID) (ContainerState, error)
 	ListContainers(ctx context.Context, filters ContainerFilters) ([]ContainerState, error)
 	Logs(ctx context.Context, id ContainerID, opts LogOptions) (io.ReadCloser, error)
@@ -73,10 +79,19 @@ type Port struct {
 	HostIP        string // empty defaults to 127.0.0.1; the proxy publishes on 0.0.0.0
 }
 
+// Image identifies the image a container was created from: the reference in
+// its configuration and, when known, the image ID that reference resolved to
+// at creation.
+type Image struct {
+	Ref string
+	ID  string
+}
+
 type ContainerState struct {
 	ID        ContainerID
 	Name      string
 	Image     string
+	ImageID   string
 	Command   []string
 	Labels    map[string]string
 	EnvFiles  []string

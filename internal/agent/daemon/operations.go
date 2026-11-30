@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/uptimenine/serve/internal/agent/cutover"
 	"github.com/uptimenine/serve/internal/agent/events"
 	"github.com/uptimenine/serve/internal/agent/healing"
 	"github.com/uptimenine/serve/internal/agent/proxy"
@@ -187,6 +188,23 @@ func (d *Daemon) handleRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	d.maintenance.Lock()
 	defer d.maintenance.Unlock()
+	// Removal forgets or reduces the rollback baselines of the selected
+	// workloads, so collect their images first: afterwards nothing names them.
+	// Cleanup keeps whatever the surviving baselines still name.
+	var removedImages []runtime.Image
+	defer func() { d.removeImages(r.Context(), removedImages) }()
+	baselines, _ := d.store.ListLastGood()
+	for _, baseline := range baselines {
+		if request.Service != "" && request.Service != baseline.Service {
+			continue
+		}
+		if request.Destination != "" && request.Destination != baseline.Destination {
+			continue
+		}
+		for _, container := range baseline.Containers {
+			removedImages = append(removedImages, runtime.Image{Ref: container.Image})
+		}
+	}
 	if err := d.removeIntent(r.Context(), request); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -211,6 +229,7 @@ func (d *Daemon) handleRemove(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
+		removedImages = append(removedImages, runtime.Image{Ref: c.Image, ID: c.ImageID})
 		removed++
 	}
 	states, err := d.store.ListDesired()
@@ -343,6 +362,8 @@ func (d *Daemon) handlePrune(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	count := 0
+	var prunedImages []runtime.Image
+	defer func() { d.removeImages(r.Context(), prunedImages) }()
 	for _, c := range containers {
 		if c.Running || c.Labels["serve.container_type"] == "proxy" || active[c.Name] {
 			continue
@@ -351,6 +372,7 @@ func (d *Daemon) handlePrune(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
+		prunedImages = append(prunedImages, runtime.Image{Ref: c.Image, ID: c.ImageID})
 		count++
 	}
 	for _, desired := range states {
@@ -365,6 +387,15 @@ func (d *Daemon) handlePrune(w http.ResponseWriter, r *http.Request) {
 	}
 	fmt.Fprintf(w, "Pruned %d container(s)\n", count)
 }
+
+// removeImages deletes the images of removed containers, keeping those any
+// rollback baseline on the host still names. It runs when a maintenance
+// operation ends, including after a failure part-way through, because the
+// containers already removed are the only record of their images.
+func (d *Daemon) removeImages(ctx context.Context, images []runtime.Image) {
+	cutover.RemoveImages(ctx, d.runtime, d.eventSink, healing.LifecycleEvent{}, images, d.store.ListLastGood)
+}
+
 func maintenanceRefreshError(w http.ResponseWriter, verb string, count int, err error) {
 	http.Error(w, fmt.Sprintf("%s %d container(s); failed to refresh actual state: %v. Retry the operation to finish the refresh.", verb, count, err), http.StatusInternalServerError)
 }

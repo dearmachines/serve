@@ -189,6 +189,16 @@ func (s *Store) LoadDesired(service string, destination string) (planner.Desired
 // cannot be read is reported in the error, but the valid states are still
 // returned so one bad file does not stop reconcile for every service.
 func (s *Store) ListDesired() ([]planner.DesiredState, error) {
+	return s.list("desired")
+}
+
+// ListLastGood loads every rollback baseline saved in the store, with the
+// same partial-result behavior as ListDesired.
+func (s *Store) ListLastGood() ([]planner.DesiredState, error) {
+	return s.list("last-good")
+}
+
+func (s *Store) list(kind string) ([]planner.DesiredState, error) {
 	var errs []error
 	if err := s.migrate(); err != nil {
 		errs = append(errs, err)
@@ -213,24 +223,24 @@ func (s *Store) ListDesired() ([]planner.DesiredState, error) {
 			continue
 		}
 		for _, entry := range entries {
-			destination, ok := strings.CutSuffix(entry.Name(), ".desired.json")
+			destination, ok := strings.CutSuffix(entry.Name(), "."+kind+".json")
 			if entry.IsDir() || !ok {
 				continue
 			}
-			var desired planner.DesiredState
-			if err := loadJSON(filepath.Join(serviceDir, entry.Name()), &desired); err != nil {
+			var state planner.DesiredState
+			if err := loadJSON(filepath.Join(serviceDir, entry.Name()), &state); err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			if desired.Service != service.Name() || desired.Destination != destination {
-				errs = append(errs, fmt.Errorf("desired state %q records identity %s/%s", filepath.Join(service.Name(), entry.Name()), desired.Service, desired.Destination))
+			if state.Service != service.Name() || state.Destination != destination {
+				errs = append(errs, fmt.Errorf("%s state %q records identity %s/%s", kind, filepath.Join(service.Name(), entry.Name()), state.Service, state.Destination))
 				continue
 			}
-			if err := ValidateIdentity(desired.Service, desired.Destination); err != nil {
-				errs = append(errs, fmt.Errorf("invalid desired state %q: %w", entry.Name(), err))
+			if err := ValidateIdentity(state.Service, state.Destination); err != nil {
+				errs = append(errs, fmt.Errorf("invalid %s state %q: %w", kind, entry.Name(), err))
 				continue
 			}
-			states = append(states, desired)
+			states = append(states, state)
 		}
 	}
 	return states, errors.Join(errs...)

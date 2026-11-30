@@ -3,6 +3,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -53,6 +55,75 @@ func TestPruneRefreshesActualStateWithoutLosingRollback(t *testing.T) {
 	lastGood, err := d.store.LoadLastGood("app", "production")
 	if err != nil || lastGood.Version != "v1" {
 		t.Fatalf("prune lost rollback configuration: %#v %v", lastGood, err)
+	}
+}
+
+func TestPruneAndRemoveDeleteImagesNoContainerUses(t *testing.T) {
+	rt := fake.NewRuntime()
+	d := New(Config{Runtime: rt, StateDir: t.TempDir(), ProxyManager: fakeproxy.NewManager(), HealthChecker: &reconcileGate{}})
+	putSerial(t, d, serialDesired("app", "v1"))
+	putSerial(t, d, serialDesired("app", "v2"))
+	putSerial(t, d, serialDesired("app", "v3"))
+
+	w := httptest.NewRecorder()
+	d.handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/prune", bytes.NewBufferString(`{"force":true}`)))
+	if w.Code != 200 {
+		t.Fatalf("prune: %d %s", w.Code, w.Body)
+	}
+	if images := rt.Images(); images["app:v1"] || !images["app:v3"] {
+		t.Fatalf("prune must delete only the pruned container's image, got %v", images)
+	}
+	if !rt.Images()["app:v2"] {
+		t.Fatalf("prune removed the image rollback needs: %v", rt.Images())
+	}
+
+	w = httptest.NewRecorder()
+	d.handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/remove", bytes.NewBufferString(`{"force":true,"service":"app","destination":"production"}`)))
+	if w.Code != 200 {
+		t.Fatalf("remove: %d %s", w.Code, w.Body)
+	}
+	if images := rt.Images(); images["app:v2"] || images["app:v3"] {
+		t.Fatalf("remove must delete the removed workload's images, including its rollback baseline, got %v", images)
+	}
+}
+
+func TestRollbackAfterPruneWorksWithoutTheRegistry(t *testing.T) {
+	rt := fake.NewRuntime()
+	d := New(Config{Runtime: rt, StateDir: t.TempDir(), ProxyManager: fakeproxy.NewManager(), HealthChecker: &reconcileGate{}})
+	putSerial(t, d, serialDesired("app", "v1"))
+	putSerial(t, d, serialDesired("app", "v2"))
+	w := httptest.NewRecorder()
+	d.handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/prune", bytes.NewBufferString(`{"force":true}`)))
+	if w.Code != 200 {
+		t.Fatalf("prune: %d %s", w.Code, w.Body)
+	}
+	rt.SetPullError(errors.New("registry unreachable"))
+
+	w = postOperation(t, d, "/v1/rollback", RollbackRequest{Service: "app", Destination: "production"})
+	var result RollbackResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode rollback response: %v: %s", err, w.Body)
+	}
+	if result.Status != "completed" {
+		t.Fatalf("rollback after prune must not need the registry: %+v", result)
+	}
+}
+
+func TestPruneFailureStillRemovesImagesOfPrunedContainers(t *testing.T) {
+	rt := fake.NewRuntime()
+	d := New(Config{Runtime: rt, StateDir: t.TempDir(), ProxyManager: fakeproxy.NewManager(), HealthChecker: &reconcileGate{}})
+	for _, version := range []string{"v1", "v2", "v3", "v4"} {
+		putSerial(t, d, serialDesired("app", version))
+	}
+	rt.SetRemoveContainerError("app-web-v2", errors.New("device busy"))
+
+	w := httptest.NewRecorder()
+	d.handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/prune", bytes.NewBufferString(`{"force":true}`)))
+	if w.Code != 500 {
+		t.Fatalf("prune must report the failed removal: %d %s", w.Code, w.Body)
+	}
+	if images := rt.Images(); images["app:v1"] {
+		t.Fatalf("image of a container pruned before the failure was orphaned: %v", images)
 	}
 }
 
