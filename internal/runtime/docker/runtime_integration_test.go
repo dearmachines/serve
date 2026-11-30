@@ -16,6 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
+
 	"github.com/uptimenine/serve/internal/runtime"
 	dockerruntime "github.com/uptimenine/serve/internal/runtime/docker"
 )
@@ -635,5 +640,170 @@ func TestDockerRuntimeSetsRestartPolicyOnStoppedContainer(t *testing.T) {
 	}
 	if state.Running || state.Restart.Policy != "no" {
 		t.Fatalf("container running=%v restart=%+v, want stopped with policy no", state.Running, state.Restart)
+	}
+}
+
+func TestDockerRuntimeRemoveImageKeepsImagesInUse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rt := newDockerRuntime(t)
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Fatalf("docker client: %v", err)
+	}
+	defer cli.Close()
+
+	if err := rt.PullImage(ctx, testImage); err != nil {
+		t.Fatalf("pull image: %v", err)
+	}
+	ref := "serve-integration-remove-image:" + strings.ToLower(fmt.Sprintf("%d", time.Now().UnixNano()))
+	if err := cli.ImageTag(ctx, testImage, ref); err != nil {
+		t.Fatalf("tag image: %v", err)
+	}
+	id, err := rt.CreateContainer(ctx, runtime.ContainerSpec{
+		Name:    testContainerName(t, "remove-image"),
+		Image:   ref,
+		Command: []string{"true"},
+		Labels:  map[string]string{"serve.integration_test": t.Name()},
+	})
+	if err != nil {
+		t.Fatalf("create container: %v", err)
+	}
+
+	if err := rt.RemoveImage(ctx, runtime.Image{Ref: ref}); err != nil {
+		t.Fatalf("removing an image a stopped container uses must not fail: %v", err)
+	}
+	if _, err := cli.ImageInspect(ctx, ref); err != nil {
+		t.Fatalf("image used by a stopped container was removed: %v", err)
+	}
+
+	removeContainer(t, rt, id)
+	if err := rt.RemoveImage(ctx, runtime.Image{Ref: ref}); err != nil {
+		t.Fatalf("remove unused image: %v", err)
+	}
+	if _, err := cli.ImageInspect(ctx, ref); !errdefs.IsNotFound(err) {
+		t.Fatalf("unused image must be removed, inspect returned %v", err)
+	}
+	if _, err := cli.ImageInspect(ctx, testImage); err != nil {
+		t.Fatalf("removing one reference must keep the image's other tags: %v", err)
+	}
+	if err := rt.RemoveImage(ctx, runtime.Image{Ref: ref}); err != nil {
+		t.Fatalf("removing an absent image must not fail: %v", err)
+	}
+}
+
+func TestDockerRuntimeRemoveImageKeepsReferenceUsedUnderAnotherSpelling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rt := newDockerRuntime(t)
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Fatalf("docker client: %v", err)
+	}
+	defer cli.Close()
+
+	if err := rt.PullImage(ctx, testImage); err != nil {
+		t.Fatalf("pull image: %v", err)
+	}
+	ref := "serve-integration-remove-spelling:" + strings.ToLower(fmt.Sprintf("%d", time.Now().UnixNano()))
+	if err := cli.ImageTag(ctx, testImage, ref); err != nil {
+		t.Fatalf("tag image: %v", err)
+	}
+	defer func() { _, _ = cli.ImageRemove(context.Background(), ref, image.RemoveOptions{}) }()
+	id, err := rt.CreateContainer(ctx, runtime.ContainerSpec{
+		Name:    testContainerName(t, "remove-spelling"),
+		Image:   "docker.io/library/" + ref,
+		Command: []string{"true"},
+		Labels:  map[string]string{"serve.integration_test": t.Name()},
+	})
+	if err != nil {
+		t.Fatalf("create container: %v", err)
+	}
+	defer removeContainer(t, rt, id)
+
+	if err := rt.RemoveImage(ctx, runtime.Image{Ref: ref}); err != nil {
+		t.Fatalf("remove image: %v", err)
+	}
+	if _, err := cli.ImageInspect(ctx, ref); err != nil {
+		t.Fatalf("reference a container uses under another spelling was removed: %v", err)
+	}
+}
+
+func TestDockerRuntimeRemoveImageFollowsTheImageWhenItsTagMoved(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rt := newDockerRuntime(t)
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Fatalf("docker client: %v", err)
+	}
+	defer cli.Close()
+
+	if err := rt.PullImage(ctx, testImage); err != nil {
+		t.Fatalf("pull image: %v", err)
+	}
+	seed, err := rt.CreateContainer(ctx, runtime.ContainerSpec{
+		Name:    testContainerName(t, "remove-moved-seed"),
+		Image:   testImage,
+		Command: []string{"true"},
+		Labels:  map[string]string{"serve.integration_test": t.Name()},
+	})
+	if err != nil {
+		t.Fatalf("create seed container: %v", err)
+	}
+	defer removeContainer(t, rt, seed)
+
+	// Two distinct releases pushed under one mutable tag.
+	ref := "serve-integration-remove-moved:" + strings.ToLower(fmt.Sprintf("%d", time.Now().UnixNano()))
+	release := func(label string) string {
+		t.Helper()
+		committed, err := cli.ContainerCommit(ctx, string(seed), container.CommitOptions{Reference: ref, Changes: []string{"LABEL serve.release=" + label}})
+		if err != nil {
+			t.Fatalf("commit release %s: %v", label, err)
+		}
+		return committed.ID
+	}
+	defer func() { _, _ = cli.ImageRemove(context.Background(), ref, image.RemoveOptions{}) }()
+
+	release("old")
+	id, err := rt.CreateContainer(ctx, runtime.ContainerSpec{
+		Name:    testContainerName(t, "remove-moved"),
+		Image:   ref,
+		Command: []string{"true"},
+		Labels:  map[string]string{"serve.integration_test": t.Name()},
+	})
+	if err != nil {
+		t.Fatalf("create container: %v", err)
+	}
+	state, err := rt.InspectContainer(ctx, id)
+	if err != nil {
+		t.Fatalf("inspect container: %v", err)
+	}
+	if state.ImageID == "" {
+		t.Fatal("container state must report the image ID it runs")
+	}
+	current := release("new")
+	retired := runtime.Image{Ref: state.Image, ID: state.ImageID}
+
+	if err := rt.RemoveImage(ctx, retired); err != nil {
+		t.Fatalf("remove image a stopped container uses: %v", err)
+	}
+	if _, err := cli.ImageInspect(ctx, state.ImageID); err != nil {
+		t.Fatalf("untagged image a stopped container uses was removed: %v", err)
+	}
+
+	removeContainer(t, rt, id)
+	if err := rt.RemoveImage(ctx, retired); err != nil {
+		t.Fatalf("remove retired image: %v", err)
+	}
+	inspect, err := cli.ImageInspect(ctx, ref)
+	if err != nil {
+		t.Fatalf("reference that moved to a newer image was removed: %v", err)
+	}
+	if inspect.ID != current {
+		t.Fatalf("reference resolves to %s, want the newer image %s", inspect.ID, current)
+	}
+	if _, err := cli.ImageInspect(ctx, state.ImageID); !errdefs.IsNotFound(err) {
+		t.Fatalf("retired image left untagged by the moved tag must be removed, inspect returned %v", err)
 	}
 }
