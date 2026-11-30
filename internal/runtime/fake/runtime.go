@@ -25,7 +25,9 @@ type Runtime struct {
 	baseTime     time.Time
 	defaultIP    string
 	pullErr      error
-	images       map[string]bool
+	images       map[string]string
+	removeErrs   map[string]error
+	deleted      map[string]bool
 	removeImgErr error
 }
 
@@ -41,7 +43,9 @@ func NewRuntime() *Runtime {
 		logs:        map[runtime.ContainerID]string{},
 		networks:    map[string]runtime.NetworkSpec{},
 		execResults: map[string]execResult{},
-		images:      map[string]bool{},
+		images:      map[string]string{},
+		removeErrs:  map[string]error{},
+		deleted:     map[string]bool{},
 		baseTime:    time.Now(),
 	}
 }
@@ -56,13 +60,18 @@ func (r *Runtime) PullImage(ctx context.Context, image string) error {
 		return r.pullErr
 	}
 	r.operations = append(r.operations, "pull_image:"+image)
-	r.images[image] = true
+	if r.images[image] == "" {
+		r.images[image] = "sha256:" + image
+	}
+	delete(r.deleted, image)
 	return nil
 }
 
-// RemoveImage mirrors Docker's unforced removal: an image that a container
-// still uses stays, and an absent image is not an error.
-func (r *Runtime) RemoveImage(ctx context.Context, image string) error {
+// RemoveImage mirrors the Docker runtime: an image that a container still
+// uses stays, as does a reference that now names a different image, and an
+// absent image is not an error.
+func (r *Runtime) RemoveImage(ctx context.Context, img runtime.Image) error {
+	image := img.Ref
 	_ = ctx
 
 	r.mu.Lock()
@@ -76,11 +85,12 @@ func (r *Runtime) RemoveImage(ctx context.Context, image string) error {
 			return nil
 		}
 	}
-	if !r.images[image] {
+	if r.images[image] == "" || (img.ID != "" && r.images[image] != img.ID) {
 		return nil
 	}
 	r.operations = append(r.operations, "remove_image:"+image)
 	delete(r.images, image)
+	r.deleted[image] = true
 	return nil
 }
 
@@ -103,6 +113,23 @@ func (r *Runtime) Images() map[string]bool {
 	return images
 }
 
+// SetRemoveContainerError makes removing the named container fail.
+func (r *Runtime) SetRemoveContainerError(name string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.removeErrs[name] = err
+}
+
+// MoveImage points an existing reference at a different image, as a pull of
+// a mutable tag does.
+func (r *Runtime) MoveImage(ref string, id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.images[ref] = id
+}
+
 func (r *Runtime) SetPullError(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -116,6 +143,11 @@ func (r *Runtime) CreateContainer(ctx context.Context, spec runtime.ContainerSpe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Like Docker, creation needs the image locally. Only an image this
+	// runtime deleted counts as missing, so tests need not pull first.
+	if r.deleted[spec.Image] {
+		return "", fmt.Errorf("no such image: %s", spec.Image)
+	}
 	r.nextID++
 	id := runtime.ContainerID(fmt.Sprintf("fake-%d", r.nextID))
 	r.operations = append(r.operations, "create_container:"+spec.Name)
@@ -124,6 +156,7 @@ func (r *Runtime) CreateContainer(ctx context.Context, spec runtime.ContainerSpe
 		ID:       id,
 		Name:     spec.Name,
 		Image:    spec.Image,
+		ImageID:  r.images[spec.Image],
 		Command:  append([]string(nil), spec.Command...),
 		Labels:   copyStringMap(spec.Labels),
 		EnvFiles: append([]string(nil), spec.EnvFiles...),
@@ -201,6 +234,10 @@ func (r *Runtime) RemoveContainer(ctx context.Context, id runtime.ContainerID) e
 	if !ok {
 		r.mu.Unlock()
 		return fmt.Errorf("container not found: %s", id)
+	}
+	if err := r.removeErrs[state.Name]; err != nil {
+		r.mu.Unlock()
+		return err
 	}
 	r.operations = append(r.operations, "remove_container:"+state.Name)
 	delete(r.containers, id)

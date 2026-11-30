@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/distribution/reference"
 	dockertypes "github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
@@ -132,26 +133,72 @@ func (r *Runtime) RemoveContainer(ctx context.Context, id runtime.ContainerID) e
 	return err
 }
 
-// RemoveImage removes one image reference without forcing. Docker refuses to
-// delete an image a container uses, but it still untags a reference when the
-// image has another tag, which would leave a retained container's reference
-// unresolvable offline. Skip any reference a container, running or stopped,
-// was created from.
-func (r *Runtime) RemoveImage(ctx context.Context, imageRef string) error {
+// RemoveImage removes the image a removed container ran, without forcing.
+//
+// Docker refuses to delete an image a container uses, but it still untags a
+// reference when the image has another one, which would leave a retained
+// container's reference unresolvable offline. So a reference that any
+// container, running or stopped, was created from is kept.
+//
+// A mutable tag may have moved since the container was created. The
+// reference then names a newer image, which is left alone, and the image the
+// container ran is removed instead if nothing else names it.
+func (r *Runtime) RemoveImage(ctx context.Context, img runtime.Image) error {
+	if img.ID != "" {
+		current, err := r.client.ImageInspect(ctx, img.Ref)
+		if err != nil && !errdefs.IsNotFound(err) {
+			return err
+		}
+		if err != nil || current.ID != img.ID {
+			return r.removeUntaggedImage(ctx, img.ID)
+		}
+	}
 	containers, err := r.client.ContainerList(ctx, container.ListOptions{All: true})
 	if err != nil {
 		return err
 	}
+	wanted := normalizeImageRef(img.Ref)
 	for _, listed := range containers {
-		if listed.Image == imageRef {
+		if normalizeImageRef(listed.Image) == wanted {
 			return nil
 		}
 	}
-	_, err = r.client.ImageRemove(ctx, imageRef, image.RemoveOptions{PruneChildren: true})
+	_, err = r.client.ImageRemove(ctx, img.Ref, image.RemoveOptions{PruneChildren: true})
+	return ignoreImageUnremovable(err)
+}
+
+func (r *Runtime) removeUntaggedImage(ctx context.Context, id string) error {
+	inspect, err := r.client.ImageInspect(ctx, id)
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(inspect.RepoTags) > 0 {
+		return nil
+	}
+	_, err = r.client.ImageRemove(ctx, id, image.RemoveOptions{PruneChildren: true})
+	return ignoreImageUnremovable(err)
+}
+
+// ignoreImageUnremovable accepts Docker's refusals to remove an image that is
+// already absent or still in use.
+func ignoreImageUnremovable(err error) error {
 	if errdefs.IsNotFound(err) || errdefs.IsConflict(err) {
 		return nil
 	}
 	return err
+}
+
+// normalizeImageRef spells a reference the way Docker stores it, so
+// "redis:8" and "docker.io/library/redis:8" compare equal.
+func normalizeImageRef(ref string) string {
+	named, err := reference.ParseNormalizedNamed(ref)
+	if err != nil {
+		return ref
+	}
+	return reference.TagNameOnly(named).String()
 }
 
 func (r *Runtime) InspectContainer(ctx context.Context, id runtime.ContainerID) (runtime.ContainerState, error) {
@@ -447,6 +494,9 @@ func inspectState(inspect dockertypes.ContainerJSON) runtime.ContainerState {
 		Name:   strings.TrimPrefix(inspect.Name, "/"),
 		Labels: mapFromConfig(inspect.Config),
 		Health: runtime.HealthUnknown,
+	}
+	if inspect.ContainerJSONBase != nil {
+		state.ImageID = inspect.Image
 	}
 	if inspect.Config != nil {
 		state.Image = inspect.Config.Image

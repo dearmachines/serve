@@ -73,6 +73,15 @@ func (s *Store) LoadDesired(service string, destination string) (planner.Desired
 
 // ListDesired loads every desired state saved in the store directory.
 func (s *Store) ListDesired() ([]planner.DesiredState, error) {
+	return s.list("desired")
+}
+
+// ListLastGood loads every rollback baseline saved in the store directory.
+func (s *Store) ListLastGood() ([]planner.DesiredState, error) {
+	return s.list("last-good")
+}
+
+func (s *Store) list(kind string) ([]planner.DesiredState, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -83,7 +92,7 @@ func (s *Store) ListDesired() ([]planner.DesiredState, error) {
 
 	var states []planner.DesiredState
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".desired.json") {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "."+kind+".json") {
 			continue
 		}
 		var desired planner.DesiredState
@@ -91,7 +100,7 @@ func (s *Store) ListDesired() ([]planner.DesiredState, error) {
 			return nil, err
 		}
 		if err := ValidateIdentity(desired.Service, desired.Destination); err != nil {
-			return nil, fmt.Errorf("invalid desired state %q: %w", entry.Name(), err)
+			return nil, fmt.Errorf("invalid %s state %q: %w", kind, entry.Name(), err)
 		}
 		states = append(states, desired)
 	}

@@ -38,6 +38,7 @@ type Starter interface {
 
 type LastGoodStore interface {
 	LoadDesired(service string, destination string) (planner.DesiredState, error)
+	LoadLastGood(service string, destination string) (planner.DesiredState, error)
 	SaveLastGood(desired planner.DesiredState) error
 }
 
@@ -73,10 +74,14 @@ func New(deps Deps) *Engine {
 }
 
 func (e *Engine) Apply(ctx context.Context, desired planner.DesiredState) error {
-	hadCurrent, err := e.preserveRollbackState(desired)
+	hadCurrent, retired, err := e.preserveRollbackState(desired)
 	if err != nil {
 		return err
 	}
+	// Runs on every exit: a failed deploy has still replaced the rollback
+	// baseline, and a failed retirement has still removed some containers.
+	// Neither leaves a container behind to rediscover the image from.
+	defer func() { e.removeImages(ctx, desired, retired) }()
 
 	if desired.Network != "" {
 		if err := e.deps.Runtime.CreateNetwork(ctx, runtime.NetworkSpec{Name: desired.Network}); err != nil {
@@ -130,7 +135,7 @@ func (e *Engine) Apply(ctx context.Context, desired planner.DesiredState) error 
 		return err
 	}
 
-	if err := e.retireOldVersions(ctx, desired, existing); err != nil {
+	if err := e.retireOldVersions(ctx, desired, existing, &retired); err != nil {
 		return err
 	}
 
@@ -142,28 +147,35 @@ func (e *Engine) Apply(ctx context.Context, desired planner.DesiredState) error 
 	return nil
 }
 
-func (e *Engine) preserveRollbackState(desired planner.DesiredState) (bool, error) {
+// preserveRollbackState makes the current desired state the rollback baseline
+// when desired differs from it. It reports whether a current state existed
+// and the images of the baseline it replaced, which rollback no longer needs.
+func (e *Engine) preserveRollbackState(desired planner.DesiredState) (bool, []runtime.Image, error) {
 	if e.deps.LastGood == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	current, err := e.deps.LastGood.LoadDesired(desired.Service, desired.Destination)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return false, nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("load current desired state: %w", err)
+		return false, nil, fmt.Errorf("load current desired state: %w", err)
 	}
 	same, err := sameDesiredState(current, desired)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if same {
-		return true, nil
+		return true, nil, nil
+	}
+	var replaced []runtime.Image
+	if previous, err := e.deps.LastGood.LoadLastGood(desired.Service, desired.Destination); err == nil {
+		replaced = baselineImages(previous)
 	}
 	if err := e.deps.LastGood.SaveLastGood(current); err != nil {
-		return false, fmt.Errorf("save previous rollback state: %w", err)
+		return false, nil, fmt.Errorf("save previous rollback state: %w", err)
 	}
-	return true, nil
+	return true, replaced, nil
 }
 
 func sameDesiredState(a planner.DesiredState, b planner.DesiredState) (bool, error) {
@@ -566,7 +578,7 @@ func (e *Engine) removeContainers(ctx context.Context, desired planner.DesiredSt
 // prunes them beyond retain_containers (which counts the current one).
 // Application containers are retained per version. Dependencies are retained
 // per dependency, counting its earlier specs.
-func (e *Engine) retireOldVersions(ctx context.Context, desired planner.DesiredState, existing []runtime.ContainerState) error {
+func (e *Engine) retireOldVersions(ctx context.Context, desired planner.DesiredState, existing []runtime.ContainerState, removedImages *[]runtime.Image) error {
 	groups := map[string][]runtime.ContainerState{}
 	for _, state := range existing {
 		if isDependency(state) {
@@ -587,17 +599,15 @@ func (e *Engine) retireOldVersions(ctx context.Context, desired planner.DesiredS
 		scopes = append(scopes, scope)
 	}
 	sort.Strings(scopes)
-	var removedImages []string
 	for _, scope := range scopes {
 		generation := func(state runtime.ContainerState) string { return state.Name }
 		if scope == "version" {
 			generation = func(state runtime.ContainerState) string { return state.Labels["serve.version"] }
 		}
-		if err := e.retire(ctx, desired, groups[scope], generation, &removedImages); err != nil {
+		if err := e.retire(ctx, desired, groups[scope], generation, removedImages); err != nil {
 			return err
 		}
 	}
-	e.removeImages(ctx, desired, removedImages)
 	return nil
 }
 
@@ -607,7 +617,7 @@ func (e *Engine) retireOldVersions(ctx context.Context, desired planner.DesiredS
 // the daemon restarts, which would run it next to its replacement on the same
 // volume or host port. Reactivating a retained spec recreates its container,
 // which restores the configured policy.
-func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, states []runtime.ContainerState, generation func(runtime.ContainerState) string, removedImages *[]string) error {
+func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, states []runtime.ContainerState, generation func(runtime.ContainerState) string, removedImages *[]runtime.Image) error {
 	byGeneration := map[string][]runtime.ContainerState{}
 	for _, state := range states {
 		byGeneration[generation(state)] = append(byGeneration[generation(state)], state)
@@ -642,7 +652,7 @@ func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, state
 				if err := e.deps.Runtime.RemoveContainer(ctx, state.ID); err != nil {
 					return err
 				}
-				*removedImages = append(*removedImages, state.Image)
+				*removedImages = append(*removedImages, runtime.Image{Ref: state.Image, ID: state.ImageID})
 				continue
 			}
 			if isDependency(state) && state.Restart.Policy != "" && state.Restart.Policy != "no" {
@@ -655,27 +665,21 @@ func (e *Engine) retire(ctx context.Context, desired planner.DesiredState, state
 	return nil
 }
 
-// removeImages deletes the images of removed containers so retired releases
-// do not fill the host's disk. The runtime keeps an image that any container
-// still uses, which protects retained versions and shared dependency images.
-// The deploy is already committed, so a failure is reported, not returned.
-func (e *Engine) removeImages(ctx context.Context, desired planner.DesiredState, images []string) {
-	seen := map[string]bool{}
-	for _, image := range images {
-		if image == "" || seen[image] {
-			continue
+// removeImages deletes the images this deploy retired, keeping those of the
+// rollback baseline. The deploy's outcome is already decided, so a failure is
+// reported, not returned.
+func (e *Engine) removeImages(ctx context.Context, desired planner.DesiredState, images []runtime.Image) {
+	event := healing.LifecycleEvent{Service: desired.Service, Destination: desired.Destination, Version: desired.Version}
+	RemoveImages(ctx, e.deps.Runtime, e.deps.Events, event, images, func() ([]planner.DesiredState, error) {
+		if e.deps.LastGood == nil {
+			return nil, nil
 		}
-		seen[image] = true
-		if err := e.deps.Runtime.RemoveImage(ctx, image); err != nil && e.deps.Events != nil {
-			_ = e.deps.Events.Emit(ctx, healing.LifecycleEvent{
-				Name:        "image_removal_failed",
-				Service:     desired.Service,
-				Destination: desired.Destination,
-				Version:     desired.Version,
-				Image:       image,
-			})
+		baseline, err := e.deps.LastGood.LoadLastGood(desired.Service, desired.Destination)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
 		}
-	}
+		return []planner.DesiredState{baseline}, err
+	})
 }
 
 func newestCreation(states []runtime.ContainerState) time.Time {

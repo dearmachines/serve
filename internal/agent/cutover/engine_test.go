@@ -127,6 +127,17 @@ func (e *env) deploy(t *testing.T, desired planner.DesiredState) {
 	}
 }
 
+// commit deploys and then records the desired state the way the agent does,
+// so the next deploy sees it as the current version and makes it the rollback
+// baseline.
+func (e *env) commit(t *testing.T, desired planner.DesiredState) {
+	t.Helper()
+	e.deploy(t, desired)
+	if err := e.store.SaveDesired(desired); err != nil {
+		t.Fatalf("save desired %s: %v", desired.Version, err)
+	}
+}
+
 func (e *env) containersByVersion(t *testing.T, version string) []runtime.ContainerState {
 	t.Helper()
 	states, err := e.rt.ListContainers(context.Background(), runtime.ContainerFilters{Labels: map[string]string{
@@ -664,19 +675,97 @@ func TestImageRemovalFailureDoesNotFailDeploy(t *testing.T) {
 	})
 	env.engine = engine
 
-	first := desiredState("v1", 1, false)
-	first.RetainContainers = 1
-	env.deploy(t, first)
+	for _, version := range []string{"v1", "v2"} {
+		desired := desiredState(version, 1, false)
+		desired.RetainContainers = 1
+		env.commit(t, desired)
+	}
 	env.rt.SetRemoveImageError(errors.New("disk busy"))
-	second := desiredState("v2", 1, false)
-	second.RetainContainers = 1
-	env.deploy(t, second)
+	third := desiredState("v3", 1, false)
+	third.RetainContainers = 1
+	env.commit(t, third)
 
-	if stale := env.containersByVersion(t, "v1"); len(stale) != 0 {
+	if stale := env.containersByVersion(t, "v2"); len(stale) != 0 {
 		t.Fatalf("retired containers must still be removed, got %+v", stale)
 	}
 	if len(sink.events) != 1 || sink.events[0].Name != "image_removal_failed" || sink.events[0].Image != "ghcr.io/acme/my-app:v1" {
 		t.Fatalf("expected one image_removal_failed event, got %+v", sink.events)
+	}
+}
+
+func TestRetentionKeepsRollbackImageUntilBaselineAdvances(t *testing.T) {
+	env := newEnv(t)
+
+	for _, version := range []string{"v1", "v2"} {
+		desired := desiredState(version, 1, false)
+		desired.RetainContainers = 1
+		env.commit(t, desired)
+	}
+	if images := env.rt.Images(); !images["ghcr.io/acme/my-app:v1"] || !images["ghcr.io/acme/my-app:v2"] {
+		t.Fatalf("rollback to v1 needs its image after its container is retired: %v", images)
+	}
+
+	third := desiredState("v3", 1, false)
+	third.RetainContainers = 1
+	env.commit(t, third)
+	images := env.rt.Images()
+	if images["ghcr.io/acme/my-app:v1"] {
+		t.Fatalf("image of a superseded rollback baseline was kept: %v", images)
+	}
+	if !images["ghcr.io/acme/my-app:v2"] || !images["ghcr.io/acme/my-app:v3"] {
+		t.Fatalf("images of the current version and rollback baseline must stay: %v", images)
+	}
+}
+
+func TestRetentionKeepsImageWhoseTagMoved(t *testing.T) {
+	env := newEnv(t)
+
+	for _, version := range []string{"v1", "v2"} {
+		desired := desiredState(version, 1, false)
+		desired.RetainContainers = 2
+		env.commit(t, desired)
+	}
+	// Something re-pulled v1's tag, which now names an image no container
+	// has run yet. Retiring v1 must not delete that newer image.
+	env.rt.MoveImage("ghcr.io/acme/my-app:v1", "sha256:repushed")
+	for _, version := range []string{"v3", "v4"} {
+		desired := desiredState(version, 1, false)
+		desired.RetainContainers = 2
+		env.commit(t, desired)
+	}
+
+	images := env.rt.Images()
+	if !images["ghcr.io/acme/my-app:v1"] {
+		t.Fatalf("reference that moved to another image was removed: %v", images)
+	}
+	if images["ghcr.io/acme/my-app:v2"] {
+		t.Fatalf("image of a pruned version was kept: %v", images)
+	}
+}
+
+func TestRetirementFailureStillRemovesImagesOfRemovedContainers(t *testing.T) {
+	env := newEnv(t)
+
+	for _, version := range []string{"v1", "v2", "v3"} {
+		env.commit(t, desiredState(version, 1, false))
+	}
+	// Lowering retention prunes v2 and then v1. v2's container is removed
+	// before v1's removal fails, and no later deploy can rediscover v2's image.
+	env.rt.SetRemoveContainerError(appContainer("web", "v1", 1, true).Name, errors.New("device busy"))
+	desired := desiredState("v4", 1, false)
+	desired.RetainContainers = 1
+	for _, container := range desired.Containers {
+		env.checker.SetStatus(container.Name, health.Healthy)
+	}
+	if err := env.engine.Apply(context.Background(), desired); err == nil {
+		t.Fatal("a failed container removal must fail the deploy")
+	}
+
+	if removed := env.containersByVersion(t, "v2"); len(removed) != 0 {
+		t.Fatalf("v2 must be removed before the failure, got %+v", removed)
+	}
+	if images := env.rt.Images(); images["ghcr.io/acme/my-app:v2"] {
+		t.Fatalf("image of a container removed before the failure was orphaned: %v", images)
 	}
 }
 

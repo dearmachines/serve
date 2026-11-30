@@ -121,6 +121,26 @@ func TestListDesiredReturnsAllSavedStates(t *testing.T) {
 	}
 }
 
+func TestListLastGoodReturnsOnlyRollbackBaselines(t *testing.T) {
+	store := agentstate.NewStore(t.TempDir())
+	baseline := planner.DesiredState{Service: "my-app", Destination: "production", Version: "v1"}
+	current := planner.DesiredState{Service: "my-app", Destination: "production", Version: "v2"}
+	if err := store.SaveLastGood(baseline); err != nil {
+		t.Fatalf("save last-good state: %v", err)
+	}
+	if err := store.SaveDesired(current); err != nil {
+		t.Fatalf("save desired state: %v", err)
+	}
+
+	listed, err := store.ListLastGood()
+	if err != nil {
+		t.Fatalf("list last-good states: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Version != "v1" {
+		t.Fatalf("expected only the v1 baseline, got %#v", listed)
+	}
+}
+
 func TestListDesiredOnMissingDirReturnsEmpty(t *testing.T) {
 	store := agentstate.NewStore(filepath.Join(t.TempDir(), "missing"))
 
