@@ -548,3 +548,90 @@ func TestRunningPinnedProxyIsAdoptedNotReplaced(t *testing.T) {
 	}
 	t.Fatal("proxy container is gone")
 }
+
+// statusLine returns the first response line for a plain-HTTP request with
+// the given Host header, without following redirects.
+func (f *proxyFixture) statusLine(host string) string {
+	f.t.Helper()
+	client := f.start(runtime.ContainerSpec{Name: fmt.Sprintf("%s-nc-%d", f.network, time.Now().UnixNano()), Image: "busybox:1.36", Network: f.network, Command: []string{"sleep", "60"}})
+	request := `printf 'GET / HTTP/1.0\r\nHost: ` + host + `\r\n\r\n' | nc -w 3 ` + f.options.ContainerName + ` 80 | head -n1`
+	output, _ := f.rt.ExecContainer(f.ctx, client, []string{"sh", "-c", request})
+	return strings.TrimSpace(output)
+}
+
+// kamal-proxy v0.8.4 redirected HTTP to HTTPS whenever TLS was on and saved
+// no redirect setting. The pinned proxy redirects only when the saved route
+// says so. A replaced proxy must keep redirecting from the moment it starts,
+// before the agent has reapplied any route: otherwise TLS routes answer over
+// plaintext HTTP in between.
+func TestPinnedProxyKeepsHTTPSRedirectOfRoutesSavedByPreviousProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	volume := fmt.Sprintf("serve-proxy-it-data-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		docker, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer docker.Close()
+		if err := docker.VolumeRemove(context.Background(), volume, true); err != nil {
+			t.Error(err)
+		}
+	})
+	mount := volume + ":/home/kamal-proxy/.config/kamal-proxy"
+	f := newProxyFixtureRunning(t, ctx, previousImage, mount)
+	secureName, _ := f.backend("secure", "secure")
+	plainName, _ := f.backend("plain", "plain")
+	if _, err := f.kamal("deploy", "secure/production/web", "--target="+secureName+":8080", "--host=secure.test", "--tls", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.kamal("deploy", "plain/production/web", "--target="+plainName+":8080", "--host=plain.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.statusLine("secure.test"); !strings.Contains(got, " 301 ") {
+		t.Fatalf("previous proxy answered HTTP for a TLS route with %q, want a 301 redirect", got)
+	}
+
+	if err := f.rt.StopContainer(ctx, f.proxyID, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.rt.RemoveContainer(ctx, f.proxyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.rt.PullImage(ctx, kamalproxy.DefaultImage); err != nil {
+		t.Fatal(err)
+	}
+	migration := f.start(runtime.ContainerSpec{Name: f.network + "-migration", Image: kamalproxy.DefaultImage, Command: kamalproxy.StateMigrationCommand(), Volumes: []string{mount}})
+	for {
+		state, err := f.rt.InspectContainer(ctx, migration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !state.Running {
+			if state.ExitCode != 0 {
+				t.Fatalf("state migration exited with %d", state.ExitCode)
+			}
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	f.proxyID = f.start(runtime.ContainerSpec{Name: f.options.ContainerName, Image: kamalproxy.DefaultImage, Network: f.network, Volumes: []string{mount}, Labels: map[string]string{"serve.managed": "true", "serve.container_type": "proxy"}})
+	f.waitForProxy()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for f.get("plain.test") != "plain" {
+		if time.Now().After(deadline) {
+			t.Fatalf("plain.test after proxy upgrade = %q", f.get("plain.test"))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if got := f.statusLine("secure.test"); !strings.Contains(got, " 301 ") {
+		list, _ := f.kamal("list", "--json")
+		t.Fatalf("replaced proxy answered HTTP for a TLS route with %q, want a 301 redirect; routes:\n%s", got, list)
+	}
+	// A route without TLS must not start redirecting.
+	if got := f.get("plain.test"); got != "plain" {
+		t.Fatalf("plain.test after the redirect check = %q", got)
+	}
+}

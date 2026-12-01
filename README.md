@@ -49,7 +49,7 @@ deploy ALL=(root) NOPASSWD: /usr/local/bin/serve
 
 The agent creates and manages the machine's shared `kamal-proxy` container when the first routed application is deployed. You do not need to start the proxy separately.
 
-The agent runs `kamal-proxy` v0.10.3, pinned by digest, and supports no other version. If a host still runs the proxy started by an earlier Serve release, the agent replaces it the first time it reconciles: it pulls the pinned image, stops the old proxy, and starts the new one, which restores its routes from the `serve-proxy-data` volume. Every application on the host is unreachable from the stop until the new proxy is up. If the image cannot be pulled, the old proxy keeps serving and deploys fail until it can.
+The agent runs `kamal-proxy` v0.10.3, pinned by digest, and supports no other version. If a host still runs the proxy started by an earlier Serve release, the agent replaces it the first time it reconciles: it pulls the pinned image, stops the old proxy, migrates the routes saved on the `serve-proxy-data` volume so TLS routes keep redirecting HTTP to HTTPS, and starts the new proxy, which restores those routes. Every application on the host is unreachable from the stop until the new proxy is up. If the image cannot be pulled, the old proxy keeps serving and deploys fail until it can. If the saved routes cannot be migrated, the old proxy is started again.
 
 ## Deploy an application
 
