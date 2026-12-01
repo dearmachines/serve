@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/docker/client"
+
 	"github.com/uptimenine/serve/internal/agent/proxy"
 	"github.com/uptimenine/serve/internal/agent/proxy/kamalproxy"
 	"github.com/uptimenine/serve/internal/runtime"
@@ -127,7 +129,30 @@ type proxyFixture struct {
 	options kamalproxy.Options
 }
 
+// previousImage is the proxy Serve pinned before v0.10.3. The agent replaces
+// it with the pinned one on the same data volume.
+const previousImage = "basecamp/kamal-proxy:v0.8.4@sha256:b46ad3ec565dea7f2a36ebc7837a6cbc0996fa1735db5429f9d2301d292c60fb"
+
 func newProxyFixture(t *testing.T, ctx context.Context) *proxyFixture {
+	t.Helper()
+	return newProxyFixtureRunning(t, ctx, kamalproxy.DefaultImage)
+}
+
+func (f *proxyFixture) waitForProxy() {
+	f.t.Helper()
+	for {
+		if _, err := f.rt.ExecContainer(f.ctx, f.proxyID, []string{"kamal-proxy", "list"}); err == nil {
+			return
+		}
+		select {
+		case <-f.ctx.Done():
+			f.t.Fatal(f.ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func newProxyFixtureRunning(t *testing.T, ctx context.Context, proxyImage string, proxyVolumes ...string) *proxyFixture {
 	t.Helper()
 	rt, err := dockerruntime.NewFromEnv()
 	if err != nil {
@@ -142,13 +167,13 @@ func newProxyFixture(t *testing.T, ctx context.Context) *proxyFixture {
 			t.Error(err)
 		}
 	})
-	for _, image := range []string{kamalproxy.DefaultImage, "busybox:1.36"} {
+	for _, image := range []string{proxyImage, "busybox:1.36"} {
 		if err := rt.PullImage(ctx, image); err != nil {
 			t.Fatal(err)
 		}
 	}
 	proxyName := f.network + "-proxy"
-	f.proxyID = f.start(runtime.ContainerSpec{Name: proxyName, Image: kamalproxy.DefaultImage, Network: f.network, Labels: map[string]string{"serve.managed": "true", "serve.container_type": "proxy"}})
+	f.proxyID = f.start(runtime.ContainerSpec{Name: proxyName, Image: proxyImage, Network: f.network, Volumes: proxyVolumes, Labels: map[string]string{"serve.managed": "true", "serve.container_type": "proxy"}})
 	f.options = kamalproxy.Options{ContainerName: proxyName, Network: f.network}
 	for {
 		if _, err := rt.ExecContainer(ctx, f.proxyID, []string{"kamal-proxy", "list"}); err == nil {
@@ -370,4 +395,156 @@ func TestRemovingWorkloadRemovesItsUnmigratedLegacyRoute(t *testing.T) {
 	if list, _ := f.kamal("list"); strings.Contains(list, service+"-web") {
 		t.Fatalf("legacy route still claims its hostname after removal:\n%s", list)
 	}
+}
+
+// Identifiers may contain "-", so two services can share a legacy route
+// name. The listed target's labels must decide, which needs the target read
+// correctly from the pinned proxy's route list.
+func TestLegacyRouteWithSameNameOfAnotherServiceKeepsServing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newProxyFixture(t, ctx)
+	base := f.network
+	// Service base with role "app-web", and service base+"-app" with role
+	// "web", both map to the legacy name base+"-app-web".
+	ownerName := base + "-owner"
+	f.start(runtime.ContainerSpec{Name: ownerName, Image: "busybox:1.36", Network: f.network,
+		Command: []string{"sh", "-c", "mkdir -p /w; echo owner >/w/index.html; httpd -f -p 8080 -h /w"},
+		Labels:  map[string]string{"serve.managed": "true", "serve.service": base, "serve.destination": "production", "serve.role": "app-web"}})
+	intruderName := f.managedBackend("intruder", base+"-app", "production")
+	if _, err := f.kamal("deploy", base+"-app-web", "--target="+ownerName+":8080", "--host=app.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	manager := kamalproxy.New(f.rt, f.options)
+	intruder := proxy.Target{Service: base + "-app", Destination: "production", Role: "web", ContainerName: intruderName, Port: 8080, HealthPath: "/"}
+
+	err := manager.SetTargets(ctx, base+"-app", "production", "web", []proxy.Target{intruder}, proxy.RouteOptions{Hosts: []string{"app.test"}})
+
+	if err == nil || !strings.Contains(err.Error(), "host settings conflict") {
+		t.Fatalf("deploy on another service's hostname = %v, want a reported host conflict", err)
+	}
+	if got := f.get("app.test"); got != "owner" {
+		t.Fatalf("app.test = %q, want the owning service still serving", got)
+	}
+}
+
+// Every replica of a role must receive traffic, not only one of them.
+func TestEveryReplicaOfARouteReceivesTraffic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newProxyFixture(t, ctx)
+	firstName, _ := f.backend("r1", "r1")
+	secondName, _ := f.backend("r2", "r2")
+	manager := kamalproxy.New(f.rt, f.options)
+	targets := []proxy.Target{
+		{Service: "app", Destination: "production", Role: "web", ContainerName: firstName, Port: 8080, HealthPath: "/"},
+		{Service: "app", Destination: "production", Role: "web", ContainerName: secondName, Port: 8080, HealthPath: "/"},
+	}
+
+	if err := manager.SetTargets(ctx, "app", "production", "web", targets, proxy.RouteOptions{Hosts: []string{"app.test"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	served := map[string]int{}
+	for range 20 {
+		served[f.get("app.test")]++
+	}
+	if served["r1"] == 0 || served["r2"] == 0 {
+		list, _ := f.kamal("list")
+		t.Fatalf("requests per replica = %v, want both replicas serving; routes:\n%s", served, list)
+	}
+}
+
+// The agent replaces a proxy of another version with the pinned image on the
+// same data volume. The routes the previous proxy saved there must be
+// restored and keep serving.
+func TestPinnedProxyRestoresRoutesSavedByPreviousProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	volume := fmt.Sprintf("serve-proxy-it-data-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		docker, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer docker.Close()
+		if err := docker.VolumeRemove(context.Background(), volume, true); err != nil {
+			t.Error(err)
+		}
+	})
+	mount := volume + ":/home/kamal-proxy/.config/kamal-proxy"
+	f := newProxyFixtureRunning(t, ctx, previousImage, mount)
+	appName, _ := f.backend("app", "app")
+	otherName, _ := f.backend("other", "other")
+	if _, err := f.kamal("deploy", "app/production/web", "--target="+appName+":8080", "--host=app.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.kamal("deploy", "other-web", "--target="+otherName+":8080", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.rt.StopContainer(ctx, f.proxyID, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.rt.RemoveContainer(ctx, f.proxyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.rt.PullImage(ctx, kamalproxy.DefaultImage); err != nil {
+		t.Fatal(err)
+	}
+	f.proxyID = f.start(runtime.ContainerSpec{Name: f.options.ContainerName, Image: kamalproxy.DefaultImage, Network: f.network, Volumes: []string{mount}, Labels: map[string]string{"serve.managed": "true", "serve.container_type": "proxy"}})
+	f.waitForProxy()
+
+	list, err := f.kamal("list", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{"app.test": "app", "anything.test": "other"} {
+		deadline := time.Now().Add(20 * time.Second)
+		for f.get(host) != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s after proxy upgrade = %q, want %q; restored routes:\n%s", host, f.get(host), want, list)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+
+	// The agent keeps managing the restored routes.
+	manager := kamalproxy.New(f.rt, f.options)
+	if err := manager.SetTargets(ctx, "app", "production", "web", nil, proxy.RouteOptions{}); err != nil {
+		t.Fatalf("remove restored route: %v", err)
+	}
+	if list, _ := f.kamal("list", "--json"); strings.Contains(list, "app/production/web") {
+		t.Fatalf("restored route still listed after removal:\n%s", list)
+	}
+}
+
+// The agent replaces a proxy whose image differs from the pinned one. Docker
+// must report a pinned proxy's image exactly as it was requested, or every
+// agent restart would take the proxy down.
+func TestRunningPinnedProxyIsAdoptedNotReplaced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newProxyFixture(t, ctx)
+	manager := kamalproxy.New(f.rt, f.options)
+
+	if err := manager.SetTargets(ctx, "app", "production", "web", nil, proxy.RouteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	states, err := f.rt.ListContainers(ctx, runtime.ContainerFilters{Labels: map[string]string{"serve.managed": "true", "serve.container_type": "proxy"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range states {
+		if state.Name != f.options.ContainerName {
+			continue
+		}
+		if state.ID != f.proxyID || state.Image != kamalproxy.DefaultImage {
+			t.Fatalf("pinned proxy was replaced: container %s image %q, want %s image %q", state.ID, state.Image, f.proxyID, kamalproxy.DefaultImage)
+		}
+		return
+	}
+	t.Fatal("proxy container is gone")
 }

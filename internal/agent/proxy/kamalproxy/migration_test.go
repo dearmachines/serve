@@ -15,26 +15,33 @@ import (
 
 const hostConflict = "Error: host settings conflict with another service\n"
 
-// listingRuntime answers "kamal-proxy list" with a fixed route table, in the
-// pinned proxy's format, without consuming the scripted exec results.
+// listingRuntime answers "kamal-proxy list --json" with a fixed set of
+// routes, in the pinned proxy's format, without consuming the scripted exec
+// results.
 type listingRuntime struct {
 	*fakeruntime.Runtime
-	routes [][3]string // name, hosts ("*" for the catch-all), target
+	routes [][3]string // name, hosts ("*" for the catch-all), targets
 }
 
 func (r *listingRuntime) ExecContainer(ctx context.Context, id runtime.ContainerID, cmd []string) (string, error) {
-	if len(cmd) == 2 && cmd[1] == "list" {
-		return routeTable(r.routes), nil
+	if len(cmd) == 3 && cmd[1] == "list" && cmd[2] == "--json" {
+		return routeJSON(r.routes), nil
 	}
 	return r.Runtime.ExecContainer(ctx, id, cmd)
 }
 
-func routeTable(routes [][3]string) string {
-	table := "\033[3;94mService\033[0m  \033[3;94mHost\033[0m  \033[3;94mTarget\033[0m  \033[3;94mState\033[0m  \033[3;94mTLS\033[0m  \n"
-	for _, route := range routes {
-		table += "\033[1;34m" + route[0] + "\033[0m  \033[m" + route[1] + "\033[0m  \033[m" + route[2] + "\033[0m  \033[mrunning\033[0m  \033[mno\033[0m  \n"
+func routeJSON(routes [][3]string) string {
+	quoted := func(list string) string {
+		if list == "*" || list == "" {
+			return "[]"
+		}
+		return `["` + strings.Join(strings.Split(list, ","), `", "`) + `"]`
 	}
-	return table
+	var entries []string
+	for _, route := range routes {
+		entries = append(entries, `"`+route[0]+`": {"hosts": `+quoted(route[1])+`, "path_prefixes": ["/"], "tls": false, "targets": `+quoted(route[2])+`, "read_targets": [], "state": "running", "rollout": {"enabled": false}}`)
+	}
+	return "{\n  " + strings.Join(entries, ",\n  ") + "\n}\n"
 }
 
 // legacyRoute is the route an agent from before destination-scoped names
@@ -360,5 +367,49 @@ func TestLegacyCleanupFailureDoesNotFailTheDeployAndIsRetried(t *testing.T) {
 
 	if got := countExecs(fake, "kamal-proxy list"); got != 2 {
 		t.Fatalf("legacy cleanup ran %d times, want a retry after the failure", got)
+	}
+}
+
+// Identifiers may contain "-", so service "my" with role "app-web" and
+// service "my-app" with role "web" share the legacy name "my-app-web". Only
+// the listed target's labels tell them apart.
+func TestLegacyRouteWithSameNameOfAnotherServiceIsNotTakenOver(t *testing.T) {
+	fake := fakeruntime.NewRuntime()
+	startProxyContainer(t, fake)
+	createManaged(t, fake, "my-app-web-production-old111-r1", "my", "production", "app-web")
+	fake.QueueExecResult("serve-proxy", hostConflict, &runtime.ExecExitError{Code: 1, Output: hostConflict})
+	rt := &listingRuntime{Runtime: fake, routes: [][3]string{legacyRoute("a.test")}}
+	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+	fake.ClearOperations()
+
+	err := manager.SetTargets(context.Background(), "my-app", "production", "web", []proxy.Target{webTarget()}, proxy.RouteOptions{Hosts: []string{"a.test"}})
+
+	if err == nil || !strings.Contains(err.Error(), "host settings conflict") {
+		t.Fatalf("another service's route was taken over: %v", err)
+	}
+	if got := strings.Join(proxyVerbs(fake), ", "); got != "deploy my-app/production/web" {
+		t.Fatalf("another service's route was touched: %s", got)
+	}
+}
+
+// A legacy route may hold several targets. All of them come back on restore.
+func TestFailedRouteMigrationRestoresEveryLegacyTarget(t *testing.T) {
+	fake := fakeruntime.NewRuntime()
+	startProxyContainer(t, fake)
+	fake.QueueExecResult("serve-proxy", hostConflict, &runtime.ExecExitError{Code: 1, Output: hostConflict})
+	fake.QueueExecResult("serve-proxy", "", nil) // remove legacy
+	fake.QueueExecResult("serve-proxy", "", errors.New("docker exec: connection reset"))
+	rt := &listingRuntime{Runtime: fake, routes: [][3]string{{"my-app-web", "a.test", "my-app-web-production-old111-r1:3000,my-app-web-production-old111-r2:3000"}}}
+	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+
+	if err := manager.SetTargets(context.Background(), "my-app", "production", "web", []proxy.Target{webTarget()}, proxy.RouteOptions{Hosts: []string{"a.test"}}); err == nil {
+		t.Fatal("a deploy that did not replace the route must fail")
+	}
+
+	restore := lastExec(t, fake, "kamal-proxy deploy my-app-web")
+	for _, arg := range []string{"--target=my-app-web-production-old111-r1:3000", "--target=my-app-web-production-old111-r2:3000"} {
+		if !strings.Contains(restore, arg) {
+			t.Fatalf("restored legacy route %q is missing %s", restore, arg)
+		}
 	}
 }
