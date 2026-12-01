@@ -81,10 +81,13 @@ func (r ResourcesConfig) NanoCPUs() (int64, error) {
 		return 0, nil
 	}
 	cpus, err := strconv.ParseFloat(r.CPUs, 64)
-	if err != nil || cpus <= 0 || math.IsInf(cpus, 0) || math.IsNaN(cpus) {
+	// Docker counts CPUs in billionths. A value that rounds below one would
+	// mean "unlimited", and one beyond int64 would overflow.
+	nano := math.Round(cpus * 1e9)
+	if err != nil || math.IsNaN(nano) || nano < 1 || nano >= math.MaxInt64 {
 		return 0, fmt.Errorf("cpus must be a positive number such as 0.5 or 2")
 	}
-	return int64(cpus * 1e9), nil
+	return int64(nano), nil
 }
 
 func validateResources(path string, resources ResourcesConfig) []string {

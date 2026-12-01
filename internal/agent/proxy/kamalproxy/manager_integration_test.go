@@ -285,3 +285,89 @@ func TestUnhealthyCandidateNeverRemovesTheLegacyRoute(t *testing.T) {
 		t.Fatalf("app.test after failed migration = %q, want the old app still routed; routes:\n%s", got, list)
 	}
 }
+
+// managedBackend is a backend carrying the labels of a Serve workload role.
+func (f *proxyFixture) managedBackend(suffix string, service string, destination string) string {
+	name := f.network + "-" + suffix
+	f.start(runtime.ContainerSpec{Name: name, Image: "busybox:1.36", Network: f.network,
+		Command: []string{"sh", "-c", "mkdir -p /w; echo " + suffix + " >/w/index.html; httpd -f -p 8080 -h /w"},
+		Labels:  map[string]string{"serve.managed": "true", "serve.service": service, "serve.destination": destination, "serve.role": "web"}})
+	return name
+}
+
+// A host conflict with a third service must leave the legacy route, which
+// still serves production, exactly as it was.
+func TestHostConflictWithAnotherServiceLeavesLegacyRouteServing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newProxyFixture(t, ctx)
+	service := f.network + "-app" // unique, so parallel hosts' workloads cannot match
+	appName := f.managedBackend("app", service, "production")
+	otherName, _ := f.backend("other", "other")
+	if _, err := f.kamal("deploy", service+"-web", "--target="+appName+":8080", "--host=app.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.kamal("deploy", "other/production/web", "--target="+otherName+":8080", "--host=other.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	manager := kamalproxy.New(f.rt, f.options)
+	target := proxy.Target{Service: service, Destination: "production", Role: "web", ContainerName: appName, Port: 8080, HealthPath: "/"}
+
+	err := manager.SetTargets(ctx, service, "production", "web", []proxy.Target{target}, proxy.RouteOptions{Hosts: []string{"app.test", "other.test"}})
+
+	if err == nil || !strings.Contains(err.Error(), "host settings conflict") {
+		t.Fatalf("conflict with another service = %v, want a reported host conflict", err)
+	}
+	if got := f.get("app.test"); got != "app" {
+		list, _ := f.kamal("list")
+		t.Fatalf("app.test after rejected deploy = %q, want the legacy route still serving; routes:\n%s", got, list)
+	}
+	if got := f.get("other.test"); got != "other" {
+		t.Fatalf("other.test after rejected deploy = %q", got)
+	}
+}
+
+// Another destination's deploy must not take the hostname of a legacy route
+// whose target belongs to production.
+func TestLegacyRouteOfAnotherDestinationKeepsServing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newProxyFixture(t, ctx)
+	service := f.network + "-app"
+	productionName := f.managedBackend("production", service, "production")
+	stagingName := f.managedBackend("staging", service, "staging")
+	if _, err := f.kamal("deploy", service+"-web", "--target="+productionName+":8080", "--host=app.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	manager := kamalproxy.New(f.rt, f.options)
+	staging := proxy.Target{Service: service, Destination: "staging", Role: "web", ContainerName: stagingName, Port: 8080, HealthPath: "/"}
+
+	err := manager.SetTargets(ctx, service, "staging", "web", []proxy.Target{staging}, proxy.RouteOptions{Hosts: []string{"app.test"}})
+
+	if err == nil || !strings.Contains(err.Error(), "host settings conflict") {
+		t.Fatalf("staging deploy on production's hostname = %v, want a reported host conflict", err)
+	}
+	if got := f.get("app.test"); got != "production" {
+		t.Fatalf("app.test = %q, want production still serving", got)
+	}
+}
+
+func TestRemovingWorkloadRemovesItsUnmigratedLegacyRoute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newProxyFixture(t, ctx)
+	service := f.network + "-app"
+	appName := f.managedBackend("app", service, "production")
+	if _, err := f.kamal("deploy", service+"-web", "--target="+appName+":8080", "--host=app.test", "--health-check-path=/"); err != nil {
+		t.Fatal(err)
+	}
+	manager := kamalproxy.New(f.rt, f.options)
+
+	if err := manager.SetTargets(ctx, service, "production", "web", nil, proxy.RouteOptions{}); err != nil {
+		t.Fatalf("remove routes: %v", err)
+	}
+
+	if list, _ := f.kamal("list"); strings.Contains(list, service+"-web") {
+		t.Fatalf("legacy route still claims its hostname after removal:\n%s", list)
+	}
+}

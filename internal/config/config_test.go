@@ -1052,6 +1052,8 @@ func TestLoadRejectsInvalidWorkloadResources(t *testing.T) {
 	for _, test := range []struct{ name, resources, want string }{
 		{"memory", "memory: lots", "servers.web.resources.memory"},
 		{"cpus", "cpus: -1", "servers.web.resources.cpus"},
+		{"cpus below one nano CPU", "cpus: 0.0000000001", "servers.web.resources.cpus"},
+		{"cpus beyond the nano CPU range", "cpus: 1e300", "servers.web.resources.cpus"},
 		{"pids", "pids: -1", "servers.web.resources.pids"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

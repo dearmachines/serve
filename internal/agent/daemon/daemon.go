@@ -69,7 +69,11 @@ type Daemon struct {
 	desired        map[string]planner.DesiredState
 	operationLocks map[string]*sync.Mutex
 	healQueues     map[string]chan runtime.RuntimeEvent
-	reconcileMu    sync.Mutex
+	// backingOff holds the services waiting out a restart backoff. Reconcile
+	// skips them: the wait runs without the service lock, and restarting the
+	// container early would defeat the backoff.
+	backingOff  map[string]bool
+	reconcileMu sync.Mutex
 	// Maintenance excludes all lifecycle operations while remove/prune enumerate
 	// and mutate workloads. Ordinary operations still use per-service locks.
 	maintenance sync.RWMutex
@@ -148,6 +152,7 @@ func New(cfg Config) *Daemon {
 		desired:        map[string]planner.DesiredState{},
 		operationLocks: map[string]*sync.Mutex{},
 		healQueues:     map[string]chan runtime.RuntimeEvent{},
+		backingOff:     map[string]bool{},
 	}
 }
 
@@ -183,6 +188,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.background.Wait()
 	// Heal workers live until ctx ends; cancel before waiting on them even
 	// when Run returns because the API server failed.
+	stopped := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -200,7 +206,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return nil
 		case event, ok := <-events:
 			if !ok {
-				if ctx.Err() != nil {
+				// The event stream follows the caller's context, which is
+				// done before the derived one is: check it, not ctx.
+				if stopped.Err() != nil {
 					return nil
 				}
 				return fmt.Errorf("runtime event stream closed")
@@ -250,6 +258,9 @@ func (d *Daemon) reconcileOne(ctx context.Context, service, destination string) 
 	lock := d.operationLock(stateKey(service, destination))
 	lock.Lock()
 	defer lock.Unlock()
+	if d.isBackingOff(stateKey(service, destination)) {
+		return nil // The pending heal restarts it when the backoff ends.
+	}
 	desired, err := d.store.LoadDesired(service, destination)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -349,23 +360,65 @@ func (d *Daemon) healWorker(ctx context.Context, queue <-chan runtime.RuntimeEve
 	}
 }
 
+// handleEvent heals one runtime event. A restart backoff can last a minute
+// or more, so it is waited out with no agent lock held: holding the service
+// lock would stall reconcile behind it, and holding the maintenance lock
+// would let a waiting remove or prune freeze every other service.
 func (d *Daemon) handleEvent(ctx context.Context, event runtime.RuntimeEvent) {
 	if event.Labels["serve.managed"] != "true" {
 		return
 	}
+	key := stateKey(event.Labels["serve.service"], event.Labels["serve.destination"])
 
+	heal := d.beginHeal(ctx, key, event)
+	if heal == nil {
+		return
+	}
+	waitErr := d.supervisor.Wait(ctx, heal)
+	d.completeHeal(ctx, key, event, heal, waitErr)
+}
+
+func (d *Daemon) beginHeal(ctx context.Context, key string, event runtime.RuntimeEvent) *healing.Heal {
 	d.maintenance.RLock()
 	defer d.maintenance.RUnlock()
-	key := stateKey(event.Labels["serve.service"], event.Labels["serve.destination"])
 	lock := d.operationLock(key)
 	lock.Lock()
 	defer lock.Unlock()
 
 	desired, ok := d.getDesired(key)
 	if !ok {
+		return nil
+	}
+	heal, _, err := d.supervisor.BeginHeal(ctx, event, desired)
+	if err != nil {
+		d.logError("heal %s: %v", event.Name, err)
+		return nil
+	}
+	if heal != nil && heal.Backoff > 0 {
+		d.setBackingOff(key, true)
+	}
+	return heal
+}
+
+// completeHeal re-reads the desired state: the service may have been removed
+// or redeployed while the backoff ran.
+func (d *Daemon) completeHeal(ctx context.Context, key string, event runtime.RuntimeEvent, heal *healing.Heal, waitErr error) {
+	d.maintenance.RLock()
+	defer d.maintenance.RUnlock()
+	lock := d.operationLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+
+	d.setBackingOff(key, false)
+	if waitErr != nil {
+		d.logError("heal %s: %v", event.Name, waitErr)
 		return
 	}
-	result, err := d.supervisor.HandleRuntimeEvent(ctx, event, desired)
+	desired, ok := d.getDesired(key)
+	if !ok {
+		return
+	}
+	result, err := d.supervisor.CompleteHeal(ctx, heal, desired)
 	if err != nil {
 		d.logError("heal %s: %v", event.Name, err)
 		return
@@ -376,6 +429,24 @@ func (d *Daemon) handleEvent(ctx context.Context, event runtime.RuntimeEvent) {
 			d.logError("post-heal apply %s %s: %v", desired.Service, desired.Destination, err)
 		}
 	}
+}
+
+// setBackingOff marks a service as waiting out a restart backoff. Callers
+// must hold the service's operation lock.
+func (d *Daemon) setBackingOff(key string, waiting bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if waiting {
+		d.backingOff[key] = true
+	} else {
+		delete(d.backingOff, key)
+	}
+}
+
+func (d *Daemon) isBackingOff(key string) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.backingOff[key]
 }
 
 func (d *Daemon) handler() http.Handler {

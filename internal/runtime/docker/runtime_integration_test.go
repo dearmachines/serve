@@ -198,6 +198,61 @@ func TestDockerRuntimeReplacesNetworkAliases(t *testing.T) {
 	}
 }
 
+// A retired container is stopped before it loses its aliases. Docker must
+// still accept the change, and a later start must not bring the alias back.
+func TestDockerRuntimeClearsNetworkAliasesOfStoppedContainer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rt := newDockerRuntime(t)
+	networkName := testContainerName(t, "alias-network")
+
+	if err := rt.PullImage(ctx, testImage); err != nil {
+		t.Fatalf("pull image: %v", err)
+	}
+	if err := rt.CreateNetwork(ctx, runtime.NetworkSpec{Name: networkName}); err != nil {
+		t.Fatalf("create network: %v", err)
+	}
+	defer removeNetwork(t, rt, networkName)
+
+	id, err := rt.CreateContainer(ctx, runtime.ContainerSpec{
+		Name:    testContainerName(t, "retired"),
+		Image:   testImage,
+		Command: []string{"sh", "-c", "sleep 60"},
+		Network: networkName,
+		Aliases: []string{"database"},
+		Labels:  map[string]string{"serve.integration_test": t.Name()},
+	})
+	if err != nil {
+		t.Fatalf("create container: %v", err)
+	}
+	defer removeContainer(t, rt, id)
+	if err := rt.StartContainer(ctx, id); err != nil {
+		t.Fatalf("start container: %v", err)
+	}
+	if err := rt.StopContainer(ctx, id, time.Second); err != nil {
+		t.Fatalf("stop container: %v", err)
+	}
+
+	if err := rt.ReplaceNetworkAliases(ctx, id, networkName, nil); err != nil {
+		t.Fatalf("clear aliases of stopped container: %v", err)
+	}
+
+	for _, phase := range []string{"stopped", "restarted"} {
+		listed, err := rt.ListContainers(ctx, runtime.ContainerFilters{Labels: map[string]string{"serve.integration_test": t.Name()}})
+		if err != nil {
+			t.Fatalf("list container: %v", err)
+		}
+		if len(listed) != 1 || listed[0].Network != networkName || len(listed[0].Aliases) != 0 {
+			t.Fatalf("%s container attachment = %+v, want network %q without aliases", phase, listed, networkName)
+		}
+		if phase == "stopped" {
+			if err := rt.StartContainer(ctx, id); err != nil {
+				t.Fatalf("restart container: %v", err)
+			}
+		}
+	}
+}
+
 func TestDockerRuntimeListsContainersByLabel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

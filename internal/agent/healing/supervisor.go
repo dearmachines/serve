@@ -124,47 +124,94 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// Heal is a restart that has been decided but not yet carried out.
+type Heal struct {
+	// Backoff is how long to wait before completing the heal.
+	Backoff time.Duration
+
+	event     runtime.RuntimeEvent
+	attempt   int
+	oomKilled bool
+}
+
+// HandleRuntimeEvent heals in one call, waiting out the backoff in between.
+// The daemon uses BeginHeal, Wait and CompleteHeal instead, so that it does
+// not hold its locks during the wait.
 func (s *Supervisor) HandleRuntimeEvent(ctx context.Context, event runtime.RuntimeEvent, desired planner.DesiredState) (Result, error) {
+	heal, result, err := s.BeginHeal(ctx, event, desired)
+	if heal == nil || err != nil {
+		return result, err
+	}
+	if err := s.Wait(ctx, heal); err != nil {
+		return Result{}, err
+	}
+	return s.CompleteHeal(ctx, heal, desired)
+}
+
+// BeginHeal records the failure, decides whether to restart, and takes the
+// failed container out of its proxy route. It returns a nil Heal when there
+// is nothing further to do; Result then says why.
+func (s *Supervisor) BeginHeal(ctx context.Context, event runtime.RuntimeEvent, desired planner.DesiredState) (*Heal, Result, error) {
 	if !healableEvent(event.Type) {
-		return Result{Ignored: true}, nil
+		return nil, Result{Ignored: true}, nil
 	}
 
 	container, ok := desiredContainer(event, desired)
 	if !ok {
-		return Result{Ignored: true}, nil
+		return nil, Result{Ignored: true}, nil
 	}
 	if !shouldRestart(container.Restart, event) {
-		return Result{Ignored: true}, nil
+		return nil, Result{Ignored: true}, nil
 	}
 
 	window, err := windowDuration(container.Restart)
 	if err != nil {
-		return Result{}, err
+		return nil, Result{}, err
 	}
 	attempt := s.recordFailure(container.Name, window)
 	oomKilled := event.OOMKilled || event.Type == runtime.EventOOM
 
 	if err := s.emit(ctx, "container_exited", desired, container, event, attempt, oomKilled); err != nil {
-		return Result{}, err
+		return nil, Result{}, err
 	}
 
 	if container.Restart.MaxAttempts > 0 && attempt > container.Restart.MaxAttempts {
 		if err := s.emit(ctx, "restart_loop_detected", desired, container, event, attempt, oomKilled); err != nil {
-			return Result{}, err
+			return nil, Result{}, err
 		}
-		return Result{MarkedUnhealthy: true}, nil
+		return nil, Result{MarkedUnhealthy: true}, nil
 	}
 
 	if err := s.removeProxyTarget(ctx, desired.Service, desired.Destination, container); err != nil {
-		return Result{}, err
+		return nil, Result{}, err
 	}
-	if err := s.sleepBackoff(ctx, container.Restart, attempt); err != nil {
-		return Result{}, err
+	backoff, err := backoffDuration(container.Restart, attempt)
+	if err != nil {
+		return nil, Result{}, err
+	}
+	return &Heal{Backoff: backoff, event: event, attempt: attempt, oomKilled: oomKilled}, Result{}, nil
+}
+
+// Wait sleeps for the heal's backoff.
+func (s *Supervisor) Wait(ctx context.Context, heal *Heal) error {
+	if heal.Backoff == 0 {
+		return nil
+	}
+	return s.sleeper.Sleep(ctx, heal.Backoff)
+}
+
+// CompleteHeal recreates the failed container. desired is the state current
+// after the wait: when it no longer contains the container (the service was
+// redeployed meanwhile), the heal is dropped.
+func (s *Supervisor) CompleteHeal(ctx context.Context, heal *Heal, desired planner.DesiredState) (Result, error) {
+	container, ok := desiredContainer(heal.event, desired)
+	if !ok {
+		return Result{Ignored: true}, nil
 	}
 	if _, err := s.reconciler.Reconcile(ctx, desired); err != nil {
 		return Result{}, err
 	}
-	if err := s.emit(ctx, "container_restarted", desired, container, event, attempt, oomKilled); err != nil {
+	if err := s.emit(ctx, "container_restarted", desired, container, heal.event, heal.attempt, heal.oomKilled); err != nil {
 		return Result{}, err
 	}
 
@@ -235,17 +282,6 @@ func (s *Supervisor) removeProxyTarget(ctx context.Context, service string, dest
 		Port:          targetPort(container),
 		HealthPath:    targetHealthPath(container),
 	})
-}
-
-func (s *Supervisor) sleepBackoff(ctx context.Context, restart planner.Restart, attempt int) error {
-	backoff, err := backoffDuration(restart, attempt)
-	if err != nil {
-		return err
-	}
-	if backoff == 0 {
-		return nil
-	}
-	return s.sleeper.Sleep(ctx, backoff)
 }
 
 func windowDuration(restart planner.Restart) (time.Duration, error) {

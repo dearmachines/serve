@@ -383,8 +383,9 @@ func TestHealingRedeployKeepsRouteOptions(t *testing.T) {
 
 func TestEmptyTargetsAreIdempotentWhenActualProxyServiceIsAbsent(t *testing.T) {
 	rt := fakeruntime.NewRuntime()
+	startProxyContainer(t, rt)
 	output := "Error: service not found\n"
-	rt.SetExecResult("serve-proxy", output, &runtime.ExecExitError{Code: 1, Output: output})
+	rt.QueueExecResult("serve-proxy", output, &runtime.ExecExitError{Code: 1, Output: output})
 	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
 	for i := 0; i < 2; i++ {
 		if err := manager.SetTargets(context.Background(), "my-app", "production", "web", nil, proxy.RouteOptions{}); err != nil {
@@ -504,7 +505,7 @@ func TestDeployMigratesConflictingLegacyRoute(t *testing.T) {
 	startProxyContainer(t, rt)
 	conflict := "Error: host settings conflict with another service\n"
 	rt.QueueExecResult("serve-proxy", conflict, &runtime.ExecExitError{Code: 1, Output: conflict})
-	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+	manager := kamalproxy.New(&listingRuntime{Runtime: rt, routes: [][3]string{legacyRoute("a.test")}}, kamalproxy.Options{Network: "serve"})
 	rt.ClearOperations()
 
 	if err := manager.SetTargets(context.Background(), "my-app", "production", "web", []proxy.Target{webTarget()}, proxy.RouteOptions{Hosts: []string{"a.test"}}); err != nil {

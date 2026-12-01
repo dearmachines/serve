@@ -7,10 +7,10 @@ Serve deploys Docker applications to your own servers over SSH. It performs heal
 Prebuilt releases are available for Linux AMD64. Install the binary on the computer you deploy from and on every deployment host:
 
 ```sh
-curl -fLO https://github.com/dearmachines/serve/releases/latest/download/serve-linux-amd64
-curl -fLO https://github.com/dearmachines/serve/releases/latest/download/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
-sudo install -m 0755 serve-linux-amd64 /usr/local/bin/serve
+curl -fLO https://github.com/dearmachines/serve/releases/latest/download/serve-linux-amd64 &&
+  curl -fLO https://github.com/dearmachines/serve/releases/latest/download/SHA256SUMS &&
+  grep ' serve-linux-amd64$' SHA256SUMS | sha256sum --check --strict - &&
+  sudo install -m 0755 serve-linux-amd64 /usr/local/bin/serve
 serve version
 ```
 
@@ -30,14 +30,16 @@ Each deployment host needs:
 Install and start the agent once on each host:
 
 ```sh
-curl -fLO https://github.com/dearmachines/serve/releases/latest/download/serve-agent.service
-curl -fLO https://github.com/dearmachines/serve/releases/latest/download/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
-sudo install -m 0644 serve-agent.service /etc/systemd/system/serve-agent.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now serve-agent
+curl -fLO https://github.com/dearmachines/serve/releases/latest/download/serve-agent.service &&
+  curl -fLO https://github.com/dearmachines/serve/releases/latest/download/SHA256SUMS &&
+  grep ' serve-agent.service$' SHA256SUMS | sha256sum --check --strict - &&
+  sudo install -m 0644 serve-agent.service /etc/systemd/system/serve-agent.service &&
+  sudo systemctl daemon-reload &&
+  sudo systemctl enable --now serve-agent
 sudo systemctl status serve-agent
 ```
+
+The steps are chained so the unit is installed only after its own checksum has been verified.
 
 Allow the SSH deployment user to invoke Serve without a password. For a user named `deploy`, create `/etc/sudoers.d/serve` with `visudo`:
 

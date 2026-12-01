@@ -140,20 +140,6 @@ func (r *Reconciler) ensureContainer(ctx context.Context, desired planner.Desire
 		result.RemovedExisting = true
 	}
 
-	if len(container.Aliases) > 0 && desired.Network != "" {
-		requested := map[string]string{}
-		for _, alias := range container.Aliases {
-			requested[alias] = container.Role
-		}
-		states, err := r.runtime.ListContainers(ctx, runtime.ContainerFilters{})
-		if err != nil {
-			return result, err
-		}
-		if err := AliasOwnershipError(states, desired.Network, desired.Service, desired.Destination, requested); err != nil {
-			return result, err
-		}
-	}
-
 	// Pull failures are tolerated when the exact image is already present
 	// locally. If creation also fails, report both errors so registry failures
 	// are not hidden behind Docker's missing-image response.
@@ -162,6 +148,15 @@ func (r *Reconciler) ensureContainer(ctx context.Context, desired planner.Desire
 	envFiles, err := r.materializeSecrets(ctx, desired, container)
 	if err != nil {
 		return result, err
+	}
+
+	// The ownership check and the attach (the container is created with its
+	// aliases) happen under one lock, taken only after the slow pull.
+	if len(container.Aliases) > 0 && desired.Network != "" {
+		defer LockAliasClaims(desired.Network)()
+		if err := r.aliasOwnershipError(ctx, desired, container); err != nil {
+			return result, errors.Join(err, cleanupEnvFiles(envFiles))
+		}
 	}
 
 	id, createErr := r.runtime.CreateContainer(ctx, runtime.ContainerSpec{
@@ -197,6 +192,18 @@ func (r *Reconciler) ensureContainer(ctx context.Context, desired planner.Desire
 	}
 	result.Created = true
 	return result, nil
+}
+
+func (r *Reconciler) aliasOwnershipError(ctx context.Context, desired planner.DesiredState, container planner.Container) error {
+	requested := map[string]string{}
+	for _, alias := range container.Aliases {
+		requested[alias] = container.Role
+	}
+	states, err := r.runtime.ListContainers(ctx, runtime.ContainerFilters{})
+	if err != nil {
+		return err
+	}
+	return AliasOwnershipError(states, desired.Network, desired.Service, desired.Destination, requested)
 }
 
 func cleanupEnvFiles(paths []string) error {

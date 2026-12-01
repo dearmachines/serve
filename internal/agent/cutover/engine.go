@@ -339,6 +339,9 @@ func (e *Engine) activateAliases(ctx context.Context, desired planner.DesiredSta
 	if desired.Network == "" {
 		return fmt.Errorf("network is required for server aliases")
 	}
+	// Held from the ownership check until every alias is attached, so a
+	// concurrent deploy or heal of another service cannot claim one in between.
+	defer reconciler.LockAliasClaims(desired.Network)()
 	if err := e.validateAliasOwnership(ctx, desired, aliased); err != nil {
 		return err
 	}
@@ -380,9 +383,12 @@ func (e *Engine) validateAliasOwnership(ctx context.Context, desired planner.Des
 	return reconciler.AliasOwnershipError(states, desired.Network, desired.Service, desired.Destination, requested)
 }
 
+// deactivateOldAliases also covers stopped containers. A retained container
+// that kept its aliases would still own them, blocking any other workload
+// from claiming the name until it is pruned.
 func (e *Engine) deactivateOldAliases(ctx context.Context, desired planner.DesiredState, existing []runtime.ContainerState) error {
 	for _, state := range existing {
-		if !state.Running || !superseded(state, desired) || state.Network == "" || len(state.Aliases) == 0 {
+		if !superseded(state, desired) || state.Network == "" || len(state.Aliases) == 0 {
 			continue
 		}
 		if err := e.deps.Runtime.ReplaceNetworkAliases(ctx, state.ID, state.Network, nil); err != nil {

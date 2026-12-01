@@ -93,3 +93,48 @@ func TestHTTPClientBoundsHangingProbe(t *testing.T) {
 		t.Fatal("health probe did not time out")
 	}
 }
+
+// A configured healthcheck timeout reaches the checker as the context
+// deadline. The default bound must not cut such a probe short.
+func TestDefaultHTTPCheckerHonoursCallerDeadlineLongerThanDefaultBound(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	status, err := health.NewBoundedHTTPChecker(50*time.Millisecond).Check(ctx, health.Target{Address: server.URL})
+
+	if err != nil {
+		t.Fatalf("check health: %v", err)
+	}
+	if status != health.Healthy {
+		t.Fatalf("a probe within the caller's deadline was cut short by the default bound: %s", status)
+	}
+}
+
+func TestDefaultHTTPCheckerBoundsProbeWithoutCallerDeadline(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	done := make(chan health.Status, 1)
+	go func() {
+		status, _ := health.NewBoundedHTTPChecker(50*time.Millisecond).Check(context.Background(), health.Target{Address: server.URL})
+		done <- status
+	}()
+
+	select {
+	case status := <-done:
+		if status != health.Unhealthy {
+			t.Fatalf("expected hanging probe to be unhealthy, got %s", status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("health probe without a caller deadline did not time out")
+	}
+}
