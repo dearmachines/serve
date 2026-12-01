@@ -384,3 +384,28 @@ func TestClientDisconnectAfterStoppingStatefulDependencyRestartsPrevious(t *test
 		t.Fatalf("candidate containers were left behind after the client disconnected: %+v", candidates)
 	}
 }
+
+// A stateful dependency is stopped before its replacement starts. The
+// retained container must still lose its aliases: stopped containers count as
+// alias owners, so it would otherwise block another workload from claiming
+// the name until it is pruned.
+func TestRetainedStoppedDependencyReleasesItsAliases(t *testing.T) {
+	env := newEnv(t)
+	first := statefulDependency("db", "s1")
+	first.Aliases = []string{"database"}
+	env.apply(t, desiredWith("v1", first))
+	second := statefulDependency("db", "s2")
+	second.Aliases = []string{"database"}
+	env.apply(t, desiredWith("v2", second))
+
+	retained := env.mustContainer(t, first.Name)
+	if retained.Running {
+		t.Fatalf("previous dependency should be stopped and retained, got %+v", retained)
+	}
+	if len(retained.Aliases) != 0 {
+		t.Fatalf("retained stopped dependency still holds aliases %v", retained.Aliases)
+	}
+	if current := env.mustContainer(t, second.Name); len(current.Aliases) != 1 || current.Aliases[0] != "database" {
+		t.Fatalf("replacement dependency aliases = %v, want [database]", current.Aliases)
+	}
+}

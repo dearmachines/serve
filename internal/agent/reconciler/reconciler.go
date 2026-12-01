@@ -81,7 +81,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, desired planner.DesiredState
 			summary.ContainersCreated++
 			summary.ContainersStarted++
 		}
-		if err := r.reconcileProxyTarget(ctx, desired.Service, container); err != nil {
+		if err := r.reconcileProxyTarget(ctx, desired.Service, desired.Destination, container); err != nil {
 			return summary, err
 		}
 	}
@@ -150,6 +150,15 @@ func (r *Reconciler) ensureContainer(ctx context.Context, desired planner.Desire
 		return result, err
 	}
 
+	// The ownership check and the attach (the container is created with its
+	// aliases) happen under one lock, taken only after the slow pull.
+	if len(container.Aliases) > 0 && desired.Network != "" {
+		defer LockAliasClaims(desired.Network)()
+		if err := r.aliasOwnershipError(ctx, desired, container); err != nil {
+			return result, errors.Join(err, cleanupEnvFiles(envFiles))
+		}
+	}
+
 	id, createErr := r.runtime.CreateContainer(ctx, runtime.ContainerSpec{
 		Name:     container.Name,
 		Image:    container.Image,
@@ -162,6 +171,11 @@ func (r *Reconciler) ensureContainer(ctx context.Context, desired planner.Desire
 		Network:  desired.Network,
 		Aliases:  append([]string(nil), container.Aliases...),
 		Volumes:  append([]string(nil), container.Volumes...),
+		Resources: runtime.Resources{
+			MemoryBytes: container.Resources.MemoryBytes,
+			NanoCPUs:    container.Resources.NanoCPUs,
+			PidsLimit:   container.Resources.PidsLimit,
+		},
 	})
 	cleanupErr := cleanupEnvFiles(envFiles)
 	if createErr != nil {
@@ -178,6 +192,18 @@ func (r *Reconciler) ensureContainer(ctx context.Context, desired planner.Desire
 	}
 	result.Created = true
 	return result, nil
+}
+
+func (r *Reconciler) aliasOwnershipError(ctx context.Context, desired planner.DesiredState, container planner.Container) error {
+	requested := map[string]string{}
+	for _, alias := range container.Aliases {
+		requested[alias] = container.Role
+	}
+	states, err := r.runtime.ListContainers(ctx, runtime.ContainerFilters{})
+	if err != nil {
+		return err
+	}
+	return AliasOwnershipError(states, desired.Network, desired.Service, desired.Destination, requested)
 }
 
 func cleanupEnvFiles(paths []string) error {
@@ -229,7 +255,7 @@ func (r *Reconciler) materializeSecrets(ctx context.Context, desired planner.Des
 	return []string{envFile}, nil
 }
 
-func (r *Reconciler) reconcileProxyTarget(ctx context.Context, service string, container planner.Container) error {
+func (r *Reconciler) reconcileProxyTarget(ctx context.Context, service string, destination string, container planner.Container) error {
 	if !container.Proxy {
 		return nil
 	}
@@ -249,6 +275,7 @@ func (r *Reconciler) reconcileProxyTarget(ctx context.Context, service string, c
 
 	proxyTarget := proxy.Target{
 		Service:       service,
+		Destination:   destination,
 		Role:          container.Role,
 		ContainerName: container.Name,
 		Port:          target.Port,
@@ -329,4 +356,33 @@ func copyStringMap(source map[string]string) map[string]string {
 		copy[key] = value
 	}
 	return copy
+}
+
+// AliasOwnershipError reports the first requested alias (alias -> role) that
+// another workload already holds on network. Stopped containers count as
+// owners: they get their alias back when healed, and Docker DNS would then
+// resolve one name to two services.
+func AliasOwnershipError(states []runtime.ContainerState, network string, service string, destination string, requested map[string]string) error {
+	for _, state := range states {
+		if state.Network != network {
+			continue
+		}
+		for _, alias := range state.Aliases {
+			role, requestedHere := requested[alias]
+			if !requestedHere {
+				continue
+			}
+			if state.Labels["serve.service"] == service &&
+				state.Labels["serve.destination"] == destination &&
+				state.Labels["serve.role"] == role {
+				continue
+			}
+			owner := state.Name
+			if ownerService, ownerRole := state.Labels["serve.service"], state.Labels["serve.role"]; ownerService != "" && ownerRole != "" {
+				owner = ownerService + "/" + ownerRole
+			}
+			return fmt.Errorf("network alias %q is already owned by %s on network %q", alias, owner, network)
+		}
+	}
+	return nil
 }
