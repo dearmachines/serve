@@ -3,6 +3,7 @@ package kamalproxy_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -633,4 +634,146 @@ func TestSubSecondTimeoutsRoundUpInsteadOfDisablingThem(t *testing.T) {
 	if !strings.Contains(exec, "--deploy-timeout=1s") || !strings.Contains(exec, "--drain-timeout=2s") {
 		t.Fatalf("timeouts not rounded up: %s", exec)
 	}
+}
+
+const outdatedProxyImage = "basecamp/kamal-proxy:v0.8.4@sha256:b46ad3ec565dea7f2a36ebc7837a6cbc0996fa1735db5429f9d2301d292c60fb"
+
+func startOutdatedProxy(t *testing.T, rt *fakeruntime.Runtime) runtime.ContainerID {
+	t.Helper()
+	id, err := rt.CreateContainer(context.Background(), runtime.ContainerSpec{
+		Name:   "serve-proxy",
+		Image:  outdatedProxyImage,
+		Labels: map[string]string{"serve.managed": "true", "serve.container_type": "proxy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.StartContainer(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func proxyContainers(t *testing.T, rt *fakeruntime.Runtime) []runtime.ContainerState {
+	t.Helper()
+	states, err := rt.ListContainers(context.Background(), runtime.ContainerFilters{Labels: map[string]string{"serve.container_type": "proxy"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return states
+}
+
+const stateMigrationName = "serve-proxy-state-migration"
+
+// Only the pinned kamal-proxy is supported. A proxy left running by an
+// earlier Serve release is replaced, not adopted; the new one restores its
+// routes from the data volume.
+func TestRunningProxyOfAnotherVersionIsReplacedByThePinnedOne(t *testing.T) {
+	rt := fakeruntime.NewRuntime()
+	outdated := startOutdatedProxy(t, rt)
+	rt.SetStartExit(stateMigrationName, 0)
+	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+
+	if err := manager.AddTarget(context.Background(), webTarget()); err != nil {
+		t.Fatalf("AddTarget: %v", err)
+	}
+
+	proxies := proxyContainers(t, rt)
+	if len(proxies) != 1 || proxies[0].ID == outdated || proxies[0].Image != kamalproxy.DefaultImage || !proxies[0].Running {
+		t.Fatalf("proxy containers after upgrade = %+v, want one running %s", proxies, kamalproxy.DefaultImage)
+	}
+	spec, _ := rt.CreatedSpec("serve-proxy")
+	if len(spec.Volumes) != 1 || !strings.HasPrefix(spec.Volumes[0], "serve-proxy-data:") {
+		t.Fatalf("replacement proxy volumes = %v, want the existing data volume", spec.Volumes)
+	}
+}
+
+// The saved routes are migrated on the data volume after the old proxy has
+// stopped writing them and before the pinned proxy reads them.
+func TestSavedRoutesAreMigratedBetweenStoppingOldProxyAndStartingPinnedOne(t *testing.T) {
+	rt := fakeruntime.NewRuntime()
+	outdated := startOutdatedProxy(t, rt)
+	rt.SetStartExit(stateMigrationName, 0)
+	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+	rt.ClearOperations()
+
+	if err := manager.AddTarget(context.Background(), webTarget()); err != nil {
+		t.Fatalf("AddTarget: %v", err)
+	}
+
+	migration, ok := rt.CreatedSpec(stateMigrationName)
+	if !ok {
+		t.Fatalf("no state migration ran; operations: %v", rt.Operations())
+	}
+	proxySpec, _ := rt.CreatedSpec("serve-proxy")
+	if migration.Image != kamalproxy.DefaultImage || !reflect.DeepEqual(migration.Volumes, proxySpec.Volumes) || !reflect.DeepEqual(migration.Command, kamalproxy.StateMigrationCommand()) {
+		t.Fatalf("state migration spec = %+v, want the pinned image running the migration on the proxy's data volume", migration)
+	}
+	if len(migration.Ports) != 0 || migration.Restart.Policy != "" {
+		t.Fatalf("state migration must be a one-off without published ports: %+v", migration)
+	}
+	operations := rt.Operations()
+	stopped := operationIndex(operations, "stop_container:"+string(outdated))
+	migrated := operationIndex(operations, "create_container:"+stateMigrationName)
+	started := operationIndex(operations, "create_container:serve-proxy")
+	if stopped < 0 || migrated < stopped || started < migrated {
+		t.Fatalf("want stop old proxy, migrate, create pinned proxy in that order; operations: %v", operations)
+	}
+	states, _ := rt.ListContainers(context.Background(), runtime.ContainerFilters{})
+	for _, state := range states {
+		if state.Name == stateMigrationName {
+			t.Fatal("the one-off migration container was left behind")
+		}
+	}
+}
+
+// If the saved routes cannot be migrated, starting the pinned proxy would
+// serve TLS routes over plaintext HTTP. The old proxy must come back instead.
+func TestOutdatedProxyIsRestartedWhenSavedRoutesCannotBeMigrated(t *testing.T) {
+	rt := fakeruntime.NewRuntime()
+	outdated := startOutdatedProxy(t, rt)
+	rt.SetStartExit(stateMigrationName, 1)
+	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+
+	err := manager.AddTarget(context.Background(), webTarget())
+
+	if err == nil || !strings.Contains(err.Error(), "migrate saved proxy routes") {
+		t.Fatalf("AddTarget error = %v, want the failed migration reported", err)
+	}
+	proxies := proxyContainers(t, rt)
+	if len(proxies) != 1 || proxies[0].ID != outdated || !proxies[0].Running {
+		t.Fatalf("proxy containers after failed migration = %+v, want the old proxy running again", proxies)
+	}
+}
+
+// Removing the old proxy takes every route offline. If the pinned image
+// cannot be pulled there is nothing to start in its place, so the old proxy
+// must keep serving and the failure must be reported.
+func TestOutdatedProxyKeepsServingWhenPinnedImageCannotBePulled(t *testing.T) {
+	rt := fakeruntime.NewRuntime()
+	outdated := startOutdatedProxy(t, rt)
+	rt.SetPullError(errors.New("registry unreachable"))
+	manager := kamalproxy.New(rt, kamalproxy.Options{Network: "serve"})
+
+	err := manager.AddTarget(context.Background(), webTarget())
+
+	if err == nil || !strings.Contains(err.Error(), "registry unreachable") {
+		t.Fatalf("AddTarget error = %v, want the pull failure reported", err)
+	}
+	proxies := proxyContainers(t, rt)
+	if len(proxies) != 1 || proxies[0].ID != outdated || !proxies[0].Running {
+		t.Fatalf("outdated proxy was taken down without a replacement: %+v", proxies)
+	}
+	if countExecs(rt, "kamal-proxy") != 0 {
+		t.Fatalf("unsupported proxy was driven: %v", rt.Operations())
+	}
+}
+
+func operationIndex(operations []string, want string) int {
+	for index, operation := range operations {
+		if operation == want {
+			return index
+		}
+	}
+	return -1
 }

@@ -2,10 +2,10 @@ package kamalproxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -17,16 +17,43 @@ import (
 )
 
 const (
-	// DefaultImage pins kamal-proxy v0.8.4 by digest so a moved tag cannot
+	// DefaultImage pins kamal-proxy v0.10.3 by digest so a moved tag cannot
 	// change the proxy that fronts every service.
-	DefaultImage         = "basecamp/kamal-proxy:v0.8.4@sha256:b46ad3ec565dea7f2a36ebc7837a6cbc0996fa1735db5429f9d2301d292c60fb"
+	DefaultImage         = "basecamp/kamal-proxy:v0.10.3@sha256:0a66b4a1e719abd497c3bdcb15d9210882059688b67c4b7e76691201a785462e"
 	DefaultContainerName = "serve-proxy"
 	DefaultDeployTimeout = 30 * time.Second
 	DefaultDrainTimeout  = 30 * time.Second
 
+	// proxyStopTimeout bounds stopping a proxy that is being replaced.
+	proxyStopTimeout = 10 * time.Second
+	// stateMigrationTimeout bounds the one-off rewrite of the saved routes.
+	stateMigrationTimeout = 30 * time.Second
+
 	// restoreGrace bounds a legacy-route restore beyond its deploy timeout.
 	restoreGrace = 10 * time.Second
 )
+
+// The proxy keeps its saved routes and certificates on this volume.
+const (
+	proxyDataVolume = "serve-proxy-data"
+	proxyDataPath   = "/home/kamal-proxy/.config/kamal-proxy"
+)
+
+// StateMigrationCommand prepares the routes another proxy version saved on
+// the data volume for the pinned one. It runs in a one-off container of the
+// pinned image, with the volume mounted, before the pinned proxy starts.
+//
+// kamal-proxy v0.8.4 redirected HTTP to HTTPS whenever TLS was enabled and
+// saved no redirect setting. The pinned proxy redirects only when the saved
+// route says so, and reads a missing setting as off. Without this step a
+// restored TLS route would answer over plaintext HTTP until it is reapplied.
+// State that already carries the setting is left untouched, so the command
+// is safe to repeat.
+func StateMigrationCommand() []string {
+	state := proxyDataPath + "/kamal-proxy.state"
+	script := `[ ! -f "$1" ] || sed -i '/"tls_redirect"/!s/"tls_enabled":true/"tls_enabled":true,"tls_redirect":true/g' "$1"`
+	return []string{"sh", "-c", script, "sh", state}
+}
 
 type Options struct {
 	Image         string
@@ -286,7 +313,7 @@ func (d deploySpec) command(name string) []string {
 // the sole route holding the requested hostnames and that it belongs to this
 // workload. Any other conflict is a genuine one and is reported untouched.
 //
-// kamal-proxy v0.8.4 cannot rename a route, and two routes cannot hold one
+// kamal-proxy cannot rename a route, and two routes cannot hold one
 // hostname, so the hostname is unclaimed between the removal and the retry.
 // The retry health-checks the targets again before claiming it: for about
 // one probe, once per migrated route, requests get 404 or reach a host-less
@@ -315,7 +342,7 @@ func (m *Manager) deploy(ctx context.Context, proxyID runtime.ContainerID, owner
 	if !exists || !onlyRouteHolding(routes, key, legacyName, spec.hosts) {
 		return false, deployErr
 	}
-	owned, ownErr := m.ownsRouteTarget(ctx, owner, legacy.target)
+	owned, ownErr := m.ownsRouteTargets(ctx, owner, legacy.Targets)
 	if ownErr != nil {
 		return false, errors.Join(deployErr, ownErr)
 	}
@@ -337,10 +364,10 @@ func (m *Manager) deploy(ctx context.Context, proxyID runtime.ContainerID, owner
 		// The route list does not carry the health check path; this role's
 		// current one is the best available.
 		restore := deploySpec{
-			addresses:     []string{legacy.target},
-			hosts:         legacy.hosts,
+			addresses:     legacy.Targets,
+			hosts:         legacy.Hosts,
 			healthPath:    spec.healthPath,
-			tls:           legacy.tls,
+			tls:           legacy.TLS,
 			deployTimeout: spec.deployTimeout,
 			drainTimeout:  spec.drainTimeout,
 		}
@@ -365,7 +392,7 @@ func (m *Manager) removeOwnLegacyRoute(ctx context.Context, proxyID runtime.Cont
 	if !exists {
 		return nil
 	}
-	owned, err := m.ownsRouteTarget(ctx, owner, legacy.target)
+	owned, err := m.ownsRouteTargets(ctx, owner, legacy.Targets)
 	if err != nil || !owned {
 		return err
 	}
@@ -373,35 +400,24 @@ func (m *Manager) removeOwnLegacyRoute(ctx context.Context, proxyID runtime.Cont
 	return err
 }
 
+// listedRoute is one entry of "kamal-proxy list --json".
 type listedRoute struct {
-	hosts  []string // empty for the host-less catch-all
-	target string
-	tls    bool
+	Hosts   []string `json:"hosts"` // empty for the host-less catch-all
+	Targets []string `json:"targets"`
+	TLS     bool     `json:"tls"`
 }
 
-var ansiStyle = regexp.MustCompile(`\x1b\[[0-9;]*m`)
-
-// listRoutes reads the proxy's routes from "kamal-proxy list". The pinned
-// CLI prints a styled table: Service, Host, Target, State, TLS.
+// listRoutes reads the proxy's routes from "kamal-proxy list --json".
 func (m *Manager) listRoutes(ctx context.Context, proxyID runtime.ContainerID) (map[string]listedRoute, error) {
-	output, err := m.runtime.ExecContainer(ctx, proxyID, []string{"kamal-proxy", "list"})
+	output, err := m.runtime.ExecContainer(ctx, proxyID, []string{"kamal-proxy", "list", "--json"})
 	if err != nil {
 		return nil, fmt.Errorf("kamal-proxy list: %w", err)
 	}
 	routes := map[string]listedRoute{}
-	for index, line := range strings.Split(ansiStyle.ReplaceAllString(output, ""), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 || (index == 0 && fields[0] == "Service") {
-			continue
+	if strings.TrimSpace(output) != "" {
+		if err := json.Unmarshal([]byte(output), &routes); err != nil {
+			return nil, fmt.Errorf("kamal-proxy list: %w", err)
 		}
-		if len(fields) < 5 {
-			return nil, fmt.Errorf("kamal-proxy list: unexpected row %q", strings.TrimSpace(line))
-		}
-		route := listedRoute{target: fields[2], tls: fields[len(fields)-1] == "yes"}
-		if fields[1] != "*" {
-			route.hosts = strings.Split(fields[1], ",")
-		}
-		routes[fields[0]] = route
 	}
 	return routes, nil
 }
@@ -412,7 +428,7 @@ func (m *Manager) listRoutes(ctx context.Context, proxyID runtime.ContainerID) (
 func onlyRouteHolding(routes map[string]listedRoute, self string, candidate string, hosts []string) bool {
 	holds := false
 	for name, route := range routes {
-		if name == self || !sharesHost(route.hosts, hosts) {
+		if name == self || !sharesHost(route.Hosts, hosts) {
 			continue
 		}
 		if name != candidate {
@@ -435,26 +451,39 @@ func sharesHost(a []string, b []string) bool {
 	return false
 }
 
-// ownsRouteTarget reports whether a route's target container belongs to
+// ownsRouteTargets reports whether a route's target containers belong to
 // owner. A legacy route name does not carry the destination, and identifiers
-// may contain "-", so names cannot settle this; the container's labels do.
-// When the container is gone the route serves nothing, and it is owner's
-// unless another destination of the same service role exists on the host.
-func (m *Manager) ownsRouteTarget(ctx context.Context, owner routeOwner, target string) (bool, error) {
-	name := target
-	if port := strings.LastIndex(target, ":"); port >= 0 {
-		name = target[:port]
+// may contain "-", so names cannot settle this; the containers' labels do.
+// When none of the containers exists the route serves nothing, and it is
+// owner's unless another destination of the same service role exists on the
+// host.
+func (m *Manager) ownsRouteTargets(ctx context.Context, owner routeOwner, targets []string) (bool, error) {
+	names := map[string]bool{}
+	for _, target := range targets {
+		name := target
+		if port := strings.LastIndex(target, ":"); port >= 0 {
+			name = target[:port]
+		}
+		names[name] = true
 	}
 	states, err := m.runtime.ListContainers(ctx, runtime.ContainerFilters{Labels: map[string]string{"serve.managed": "true"}})
 	if err != nil {
 		return false, err
 	}
+	found := false
 	for _, state := range states {
-		if state.Name == name {
-			return state.Labels["serve.service"] == owner.service &&
-				state.Labels["serve.destination"] == owner.destination &&
-				state.Labels["serve.role"] == owner.role, nil
+		if !names[state.Name] {
+			continue
 		}
+		if state.Labels["serve.service"] != owner.service ||
+			state.Labels["serve.destination"] != owner.destination ||
+			state.Labels["serve.role"] != owner.role {
+			return false, nil
+		}
+		found = true
+	}
+	if found {
+		return true, nil
 	}
 	for _, state := range states {
 		if state.Labels["serve.service"] == owner.service &&
@@ -503,7 +532,14 @@ func sameRoutedService(a routedService, b routedService) bool {
 	return sameAddresses(a.route.Hosts, b.route.Hosts)
 }
 
-// ensureProxy adopts a running proxy container or boots a new one.
+// ensureProxy adopts a running proxy container or boots a new one. Only the
+// configured image is supported: a proxy running another one (left by an
+// earlier Serve release) is replaced, and the new proxy restores its routes
+// from the data volume. Every route is down between the two, so the image
+// is pulled first and the old proxy keeps serving if that fails. Between
+// stopping the old proxy and starting the new one, the saved routes are
+// migrated (see StateMigrationCommand); if that fails the old proxy is
+// started again.
 // Callers must hold m.mu.
 func (m *Manager) ensureProxy(ctx context.Context) (runtime.ContainerID, error) {
 	if m.proxyID != "" {
@@ -521,13 +557,38 @@ func (m *Manager) ensureProxy(ctx context.Context) (runtime.ContainerID, error) 
 	if err != nil {
 		return "", err
 	}
+	pulled := false
 	for _, state := range states {
 		if state.Name != m.opts.ContainerName {
 			continue
 		}
-		if state.Running {
+		if state.Running && state.Image == m.opts.Image {
 			m.proxyID = state.ID
 			return state.ID, nil
+		}
+		if state.Image != m.opts.Image {
+			if err := m.runtime.PullImage(ctx, m.opts.Image); err != nil {
+				return "", fmt.Errorf("replace proxy running %s: pull %s: %w", state.Image, m.opts.Image, err)
+			}
+			pulled = true
+		}
+		if state.Running {
+			if err := m.runtime.StopContainer(ctx, state.ID, proxyStopTimeout); err != nil {
+				return "", fmt.Errorf("stop proxy running %s: %w", state.Image, err)
+			}
+		}
+		if state.Image != m.opts.Image {
+			// The old proxy no longer writes its state and the pinned one
+			// has not read it yet.
+			if err := m.migrateSavedState(ctx); err != nil {
+				err = fmt.Errorf("migrate saved proxy routes: %w", err)
+				if state.Running {
+					if restartErr := m.runtime.StartContainer(context.WithoutCancel(ctx), state.ID); restartErr != nil {
+						err = errors.Join(err, fmt.Errorf("restart proxy running %s: %w", state.Image, restartErr))
+					}
+				}
+				return "", err
+			}
 		}
 		if err := m.runtime.RemoveContainer(ctx, state.ID); err != nil {
 			return "", err
@@ -536,7 +597,10 @@ func (m *Manager) ensureProxy(ctx context.Context) (runtime.ContainerID, error) 
 
 	// A pull failure is tolerated when the image is already present: the
 	// registry being down must not keep the proxy from restarting.
-	pullErr := m.runtime.PullImage(ctx, m.opts.Image)
+	var pullErr error
+	if !pulled {
+		pullErr = m.runtime.PullImage(ctx, m.opts.Image)
+	}
 	id, err := m.runtime.CreateContainer(ctx, runtime.ContainerSpec{
 		Name:  m.opts.ContainerName,
 		Image: m.opts.Image,
@@ -550,7 +614,7 @@ func (m *Manager) ensureProxy(ctx context.Context) (runtime.ContainerID, error) 
 		},
 		Network: m.opts.Network,
 		Restart: runtime.RestartPolicy{Policy: "unless-stopped"},
-		Volumes: []string{"serve-proxy-data:/home/kamal-proxy/.config/kamal-proxy"},
+		Volumes: []string{proxyDataVolume + ":" + proxyDataPath},
 	})
 	if err != nil {
 		if pullErr != nil {
@@ -563,6 +627,56 @@ func (m *Manager) ensureProxy(ctx context.Context) (runtime.ContainerID, error) 
 	}
 	m.proxyID = id
 	return id, nil
+}
+
+// migrateSavedState runs StateMigrationCommand in a one-off container of
+// the pinned image on the proxy's data volume and waits for it to finish.
+func (m *Manager) migrateSavedState(ctx context.Context) error {
+	labels := map[string]string{"serve.managed": "true", "serve.container_type": "proxy-state-migration"}
+	leftovers, err := m.runtime.ListContainers(ctx, runtime.ContainerFilters{Labels: labels})
+	if err != nil {
+		return err
+	}
+	for _, leftover := range leftovers {
+		if err := m.runtime.RemoveContainer(ctx, leftover.ID); err != nil {
+			return err
+		}
+	}
+
+	id, err := m.runtime.CreateContainer(ctx, runtime.ContainerSpec{
+		Name:    m.opts.ContainerName + "-state-migration",
+		Image:   m.opts.Image,
+		Command: StateMigrationCommand(),
+		Labels:  labels,
+		Volumes: []string{proxyDataVolume + ":" + proxyDataPath},
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = m.runtime.RemoveContainer(context.WithoutCancel(ctx), id) }()
+	if err := m.runtime.StartContainer(ctx, id); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, stateMigrationTimeout)
+	defer cancel()
+	for {
+		state, err := m.runtime.InspectContainer(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !state.Running {
+			if state.ExitCode != 0 {
+				return fmt.Errorf("state migration exited with code %d", state.ExitCode)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("state migration did not finish: %w", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func address(target proxy.Target) string {

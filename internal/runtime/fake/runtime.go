@@ -30,6 +30,7 @@ type Runtime struct {
 	removeErrs   map[string]error
 	deleted      map[string]bool
 	removeImgErr error
+	startExits   map[string]int
 }
 
 type execResult struct {
@@ -48,6 +49,7 @@ func NewRuntime() *Runtime {
 		images:      map[string]string{},
 		removeErrs:  map[string]error{},
 		deleted:     map[string]bool{},
+		startExits:  map[string]int{},
 		baseTime:    time.Now(),
 	}
 }
@@ -187,9 +189,22 @@ func (r *Runtime) StartContainer(ctx context.Context, id runtime.ContainerID) er
 	state.Running = true
 	state.ExitCode = 0
 	state.OOMKilled = false
+	if exitCode, exits := r.startExits[state.Name]; exits {
+		state.Running = false
+		state.ExitCode = exitCode
+	}
 	r.operations = append(r.operations, "start_container:"+string(id))
 	r.containers[id] = state
 	return nil
+}
+
+// SetStartExit makes the named container a one-off command: it has already
+// exited with exitCode by the time StartContainer returns.
+func (r *Runtime) SetStartExit(name string, exitCode int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.startExits[name] = exitCode
 }
 
 func (r *Runtime) StopContainer(ctx context.Context, id runtime.ContainerID, timeout time.Duration) error {
